@@ -58,10 +58,10 @@ export class AboutDialog {
 
             <div class="about-credit">
                 Done with care by
-                <a href="https://rebase.pro" target="_blank" rel="noopener noreferrer" class="about-link">rebase.pro</a>
+                <a href="https://corabase.dev" target="_blank" rel="noopener noreferrer" class="about-link">corabase.dev</a>
             </div>
             <div class="about-contact">
-                <a href="mailto:hello@rebase.pro" class="about-email">hello@rebase.pro</a>
+                <a href="mailto:hello@corabase.dev" class="about-email">hello@corabase.dev</a>
             </div>
             <div class="about-legal">
                 <a href="https://dadaki.com/privacy" target="_blank" rel="noopener noreferrer" class="about-link">Privacy Policy</a>
