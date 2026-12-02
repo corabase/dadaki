@@ -27,7 +27,7 @@ import { extname, join, resolve } from 'node:path';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import puppeteer, { type Browser } from 'puppeteer';
-import { APP_DIST, CHROME_ARGS, freePort, SERVER_ARGV, serveStatic } from './harness.ts';
+import { APP_DIST, CHROME_ARGS, freePort, SERVER_ARGV, serveStatic, testEnv } from './harness.ts';
 import { readConfig } from './src/config.ts';
 
 const CERT_DIR = process.argv[2] ?? '/tmp';
@@ -143,6 +143,7 @@ const httpServed = await serveStatic(APP_DIST);
         await client.connect(
             new StdioClientTransport({
                 command: process.execPath,
+                env: testEnv(),
                 args: [...SERVER_ARGV, '--mode', 'bridge', '--port', '0'],
             }),
         );
@@ -157,7 +158,7 @@ const httpServed = await serveStatic(APP_DIST);
                 text,
             },
         );
-        check('and says which URL to open', /bridge URL/.test(text), text);
+        check('and says which URL to open', /agentBridge=\d+&token=/.test(text), text);
     } catch (err) {
         check(
             'an unattached bridge answers in seconds, not minutes',
@@ -326,6 +327,7 @@ const httpServed = await serveStatic(APP_DIST);
             await client.connect(
                 new StdioClientTransport({
                     command: process.execPath,
+                    env: testEnv(),
                     args: [
                         ...SERVER_ARGV,
                         '--mode',

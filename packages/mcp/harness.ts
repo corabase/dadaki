@@ -12,10 +12,12 @@
  * installing the server would pull down a browser it never launches.
  */
 
+import { mkdtempSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { createServer as createNetServer } from 'node:net';
+import { tmpdir } from 'node:os';
 import { extname, join, normalize, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
@@ -38,6 +40,24 @@ export const APP_DIST = resolve(HERE, '../app/dist');
  */
 export const TEST_BUNDLE = Boolean(process.env.DADAKI_MCP_TEST_BUNDLE);
 export const SERVER = TEST_BUNDLE ? resolve(HERE, 'dist/index.js') : resolve(HERE, 'src/index.ts');
+
+/**
+ * A throwaway home for everything the server remembers — the bridge token,
+ * paired agent keys — so a test run can never overwrite the real ones in
+ * ~/.dadaki. It used to: the `connect` test saved a fake token over the user's
+ * own, orphaning their pairing. Set on import, so in-process `readConfig` and
+ * plain `spawn` pick it up too; servers started through the MCP SDK need
+ * `env: testEnv()`, because the SDK passes only a minimal environment on.
+ */
+export const TEST_HOME = mkdtempSync(join(tmpdir(), 'dadaki-mcp-test-'));
+process.env.DADAKI_MCP_HOME = TEST_HOME;
+
+/** The environment to start a server under test with. */
+export function testEnv(extra: Record<string, string> = {}): Record<string, string> {
+    const env: Record<string, string> = {};
+    for (const [k, v] of Object.entries(process.env)) if (v !== undefined) env[k] = v;
+    return { ...env, DADAKI_MCP_HOME: TEST_HOME, ...extra };
+}
 
 /** How to spawn the server under test — the bundle needs no type stripping. */
 export const SERVER_ARGV = TEST_BUNDLE ? [SERVER] : ['--experimental-strip-types', SERVER];
@@ -130,6 +150,7 @@ export async function startBridgedSession(
     await client.connect(
         new StdioClientTransport({
             command: process.execPath,
+            env: testEnv(),
             args: [...SERVER_ARGV, '--mode', 'bridge', '--port', String(port), '--token', token],
         }),
     );

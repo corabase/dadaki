@@ -91,8 +91,10 @@ Any other client, same command in its own config:
 all. Add `"--mode", "bridge"` — or `"env": {"DADAKI_MCP_MODE": "bridge"}` — to
 drive an editor running on your own machine instead.
 
-Then open a document, click **Connect agent**, and give your agent the
-8-character code. It calls the `connect` tool with it and is attached.
+Then, **once**: sign in at dadaki.com, open a document, click **Connect agent**,
+and give your agent the 8-character code. It calls the `connect` tool with it
+and is paired. From then on every session just works, with no code: see
+[Pair once](#pair-once) below.
 
 #### From a checkout
 
@@ -118,22 +120,44 @@ npm package ships; `npm publish` from `packages/mcp` runs it first.
 npx -y @dadaki/mcp --mode relay --url https://your-app/
 ```
 
-Then, in the app: open a document, click **Connect agent**, and give the agent
-the 8-character code. The agent calls the `connect` tool with it and is attached
-— no URL, no token, nothing to paste into a config. Codes are single-use and
-expire in ten minutes.
+Then, in the app: sign in, open a document, click **Connect agent**, and give the
+agent the 8-character code. The agent calls the `connect` tool with it — no URL,
+no token, nothing to paste into a config. Codes are single-use and expire in ten
+minutes.
+
+#### Pair once
+
+MCP clients start a fresh server process for every session, so anything tied to
+one process means a code per session. Pairing therefore is not:
+
+- **Consent once, in the browser.** Redeeming a code while you are signed in
+  pairs the agent with your **account**. The relay mints an agent key and the
+  server saves it in `~/.dadaki/credentials.json` (directory 0700, file 0600,
+  one key per deployment, so staging never overwrites production). The relay
+  keeps only a hash of it.
+- **Every later process starts paired.** It never calls `connect` and never asks
+  for a code. Each call goes to the document you **most recently focused**, in
+  any tab or window where you're signed in. `list_documents` shows every open
+  document and `use_document` pins one. If a pinned document closes, the call
+  fails and changes nothing, rather than landing in a different document.
+- **Nothing open is not a pairing problem.** With no document open, tools say
+  *open a document in Dadaki*, never *give me a code*. A reload is waited out:
+  each tab keeps its session across reloads.
+- **Revocable.** The **Agent** menu in the editor header lists your paired
+  agents (client, machine, when last active) with **Revoke** next to each. A
+  revoked key stops on its next call, and the server deletes it from disk and
+  says so. Pairing again on the same machine replaces its key and retires the
+  old one.
+
+Signed out there is no account to hold the trust, so a code attaches that one
+tab only, as before. `DADAKI_MCP_AGENT_KEY` supplies a key from the environment
+instead of the file, and `DADAKI_MCP_HOME` moves `~/.dadaki`.
 
 `?agentBridge=cloud&token=…` still works for scripted setups, but nothing needs
 it any more. From either route it behaves exactly like bridge mode — same tools,
 same badge, same one-call-one-undo — except the calls travel through the app's
-backend (`/api/functions/agent-bridge`) instead of a loopback socket.
-
-If a tool reports that no editor is attached, that is the message to act on: it
-names the button and the code, and it comes back in a few seconds rather than
-blocking until the client's own timeout fires.
-
-Sessions live in the backend process's memory, so a horizontally scaled
-deployment would need sticky routing or a shared store.
+backend (`/api/functions/agent-bridge`) instead of a loopback socket. Every
+piece of relay state is a Postgres row, so any replica can serve any request.
 
 ### Bridge mode
 
@@ -155,8 +179,15 @@ link) and remembered, so reloads stay attached — call
 the token is persisted to `~/.dadaki/agent-bridge.json` (mode 0600, outside any
 repo so it is never committed). A token minted per run would reject the attached
 tab on every server restart, which would mean re-pasting a URL constantly and
-make the mode unusable. If port 7331 is taken the server falls back to a free
-one and says so — that run's URL is the one to use.
+make the mode unusable.
+
+**Several sessions share one tab.** Each agent session starts its own server,
+and they all want port 7331. A server that finds the port held by another
+`dadaki-mcp` joins it as a peer: its calls are run by the server holding the
+port, against the same attached tab, and the URL it prints is the same one.
+When that server exits, a peer takes the port over and the tab, which redials
+with backoff, comes back on its own. Only when the port is held by something
+else does the server fall back to a free one and say so.
 
 You keep working in the same window while the agent does. Its edits are ordinary
 edits: same undo history, same granularity, so you can undo its work, correct
@@ -192,6 +223,7 @@ specifically — a test that would have caught the original mistake.
 | Canvas | `set_canvas`, `fit_canvas_to_artwork` |
 | Structuring | `group`, `ungroup`, `duplicate`, `delete`, `clear`, `rename`, `boolean` |
 | Session | `undo`, `redo` |
+| Connecting | `connect` (once per machine), `list_documents`, `use_document` |
 
 Coordinates are world units with y growing downward. Colours are CSS hex.
 
@@ -251,8 +283,10 @@ pnpm --filter @dadaki/mcp smoke               # full MCP round-trip, every tool
 pnpm --filter @dadaki/mcp smoke:bundle        # the same, against the published bundle
 pnpm --filter @dadaki/mcp smoke:bridge        # bridge mode, incl. its security rules
 pnpm --filter @dadaki/mcp smoke:modes <dir>   # every mode; <dir> holds cert.pem/key.pem
-pnpm --filter @dadaki/mcp smoke:offline       # relay economics, against a stand-in backend
+pnpm --filter @dadaki/mcp smoke:offline       # relay economics and pair-once, against a stand-in backend
+pnpm --filter @dadaki/mcp smoke:shared        # several bridge servers sharing one tab
 pnpm --filter @dadaki/mcp smoke:relay         # relay against a real deployment
+node packages/mcp/smoke_pairing.mjs <CODE> <backend>  # pair once, end to end, signed in
 ```
 
 **`smoke:bundle` matters more than it looks.** What npm ships is not these
@@ -265,7 +299,13 @@ test takes `DADAKI_MCP_TEST_BUNDLE=1` and runs against `dist/index.js` instead.
 whether a tool call cost one HTTP round-trip or two, and that difference is the
 whole latency of a drawing loop. A stand-in backend can also refuse a pairing
 code or vanish entirely on demand, which is how the failure messages get tested
-at all.
+at all. It also walks pair-once end to end: unpaired, `connect`, a brand-new
+process working with no code, picking a document, a picked document closing,
+nothing open, pairing again, and revocation.
+
+**Tests never touch `~/.dadaki`.** `harness.ts` points `DADAKI_MCP_HOME` at a
+temporary directory for every server a test starts. An earlier version did not,
+and the `connect` test saved a fake token over the real one.
 
 The unit tests cover the agent API against the real WASM engine. The smoke tests
 cover what only exists assembled: the MCP handshake, each transport, CanvasKit

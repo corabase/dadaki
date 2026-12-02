@@ -19,6 +19,9 @@ import { fileURLToPath } from 'node:url';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { randomBytes } from 'node:crypto';
+import { mkdtempSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import puppeteer from 'puppeteer';
 
 const FRONTEND = process.env.RELAY_FRONTEND ?? 'http://localhost:5200';
@@ -35,7 +38,11 @@ const call = async (n, a={}) => { const r = await client.callTool({name:n,argume
 
 try {
   // The agent side points at the BACKEND origin (dev: API is separate).
+  // A throwaway DADAKI_MCP_HOME: a real pairing in ~/.dadaki must never be
+  // read here (it would route calls by account, not by this test's token) or
+  // overwritten.
   await client.connect(new StdioClientTransport({ command: process.execPath,
+    env: { ...process.env, DADAKI_MCP_HOME: mkdtempSync(join(tmpdir(), 'dadaki-relay-smoke-')) },
     args: ['--experimental-strip-types', SERVER, '--mode', 'relay', '--url', BACKEND, '--token', TOKEN] }));
 
   const page = await browser.newPage();

@@ -29,6 +29,25 @@ All notable changes to this project are documented here. The format follows
 
 ### MCP server
 
+- **Pair once, then never read out a code again.** Every agent session starts
+  a fresh server process, and each one met "no editor is attached" and asked
+  for a new code, which minted a new tab token and orphaned the last pairing.
+  Signed in, redeeming a code now pairs the agent with your account: the server
+  saves a key in `~/.dadaki/credentials.json` (0600), and every later process
+  starts paired and sends its calls to the document you most recently focused.
+  `list_documents` and `use_document` pick between several. With nothing open,
+  tools say to open a document rather than to pair. The editor's agent menu
+  lists paired agents with a **Revoke** button, and a revoked key stops on its
+  next call. Needs the matching `agent-bridge` backend; signed-out pairing
+  still attaches one tab, as before.
+- **Bridge mode: several sessions share one tab.** A second server used to
+  find port 7331 taken, move to a random port and print a new URL. It now joins
+  the server holding the port and drives the same tab, then takes the port
+  over when that server exits.
+- **Tests no longer write to `~/.dadaki`.** The `connect` smoke test saved a
+  fake token over the real one. Every server a test starts now uses a temporary
+  `DADAKI_MCP_HOME`.
+
 Published on its own as `@dadaki/mcp` 1.0.0-beta.4, which brings it level with
 the rest of the project.
 

@@ -46,6 +46,7 @@
         "smoke:modes": "node --experimental-strip-types smoke_modes.ts",
         "smoke:relay": "node smoke_relay.mjs",
         "smoke:offline": "node --experimental-strip-types smoke_relay_offline.ts",
+        "smoke:shared": "node --experimental-strip-types smoke_bridge_shared.ts",
         "smoke:bundle": "node build.mjs && DADAKI_MCP_TEST_BUNDLE=1 node --experimental-strip-types smoke.ts"
     },
     "devDependencies": {

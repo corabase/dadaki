@@ -1,4 +1,5 @@
 #!/usr/bin/env -S node --experimental-strip-types
+
 /**
  * Dadaki MCP server — lets an agent author vector artwork the way a designer
  * would: place shapes, style them, align and combine them, then LOOK at the
@@ -16,8 +17,9 @@
  * has open, never one this server owns. Nothing in the tool layer below knows
  * which is in use.
  *
- *   relay (default)  drive the user's tab in the hosted app, paired by its
- *                    backend with an 8-character code
+ *   relay (default)  drive the user's tab in the hosted app. Paired once with
+ *                    an 8-character code; after that this machine holds a key
+ *                    for their account and attaches by itself
  *   bridge           drive the user's tab on this machine, over loopback
  *   --url <addr>     point either at a dev server, staging, or a deployment
  *
@@ -26,6 +28,7 @@
  *   node --experimental-strip-types packages/mcp/src/index.ts --mode bridge
  */
 
+import { hostname } from 'node:os';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
@@ -97,6 +100,13 @@ THINGS THAT WILL BITE:
   - Every call is one undo step. If a drawing goes wrong, undo, or clear and
     start again — repairing a mess usually costs more than redoing it.
 
+CONNECTING: do not ask the person for a pairing code up front. Just call the
+tools. They act on the document the person most recently focused
+(list_documents / use_document to pick another). Only if a tool says this agent
+is not paired, or was revoked, ask them for the code from "Connect agent" and
+call connect. That happens once per machine. If a tool says no document is
+open, ask them to open one; no code is involved.
+
 SOMEONE IS ALWAYS WATCHING: every mode drives a document open in a person's
 own window, live, while they look at it. Use select so they can see which
 object you are working on, and prefer several small labelled steps over one
@@ -157,9 +167,30 @@ async function created(method: string, args: unknown[]) {
 
 // ─── Connecting ─────────────────────────────────────────────────────────
 
+/** The optional, relay-only parts of a transport. */
+type Pairable = {
+    mode: string;
+    claim?: (code: string, label?: string) => Promise<{ token: string; remembered: boolean }>;
+    documents?: () => Promise<
+        Array<{ id: string; docId: string | null; title: string | null; mostRecent: boolean }>
+    >;
+    pin?: (id: string | undefined) => Promise<unknown>;
+    pinnedDocument?: { id: string; title: string | null };
+};
+const pairable = session as unknown as Pairable;
+
+/**
+ * What the person sees next to this agent in their list of paired agents, so
+ * they can tell which one to revoke: the client that launched us, and where.
+ */
+function agentLabel(): string {
+    const client = server.server.getClientVersion()?.name ?? 'MCP agent';
+    return `${client} on ${hostname().replace(/\.local$/, '')}`;
+}
+
 tool(
     'connect',
-    'Attach to the document someone has open in dadaki. Ask them to click "Connect agent" in the editor header and read you the 8-character code, then pass it here. Use this whenever a tool reports that no editor is attached. You never need a URL or a token — only the code.',
+    'Pair this agent with the person\'s Dadaki account. A ONE-TIME step: only call it when a tool says this agent is not paired, or that its pairing was revoked. Do not call it pre-emptively, and do not ask for a code otherwise — once paired, every tool just works in every later session, on whatever document the person has open. To pair, ask them to click "Connect agent" in the Dadaki editor header and read you the 8-character code, then pass it here.',
     {
         code: z
             .string()
@@ -167,19 +198,69 @@ tool(
             .describe('The 8-character code from the editor, e.g. "K7F2-QD9M" (dashes optional)'),
     },
     async (a) => {
-        const relay = session as { claim?: (code: string) => Promise<string>; mode: string };
-        if (typeof relay.claim !== 'function') {
+        if (typeof pairable.claim !== 'function') {
             throw new Error(
-                `this server is running in ${relay.mode} mode, which attaches directly and has no ` +
-                    'pairing step — connect is only for relay mode (the hosted app).',
+                `this server is running in ${pairable.mode} mode, which attaches directly and has ` +
+                    'no pairing step — connect is only for relay mode (the hosted app).',
             );
         }
-        const token = await relay.claim(a.code);
-        rememberToken(token);
-        // Prove it end to end rather than reporting a paired token that turns
-        // out to drive nothing: if the tab is really there, describe answers.
+        const { token, remembered } = await pairable.claim(a.code, agentLabel());
+        if (!remembered) rememberToken(token);
+        // Prove it end to end rather than reporting a pairing that turns out to
+        // drive nothing: if the tab is really there, describe answers.
         const scene = await session.call<SceneDescription>('describe');
-        return { connected: true, ...summarizeForConnect(scene) };
+        return {
+            connected: true,
+            remembered,
+            note: remembered
+                ? 'Paired. This machine stays paired with their account: later sessions need no code, and tools act on the document they most recently focused (see list_documents). They can revoke this agent from the editor.'
+                : 'Connected to this one tab only, because the person is signed out of Dadaki. If they sign in and pair again, the pairing is remembered and no further codes are needed.',
+            ...summarizeForConnect(scene),
+        };
+    },
+);
+
+tool(
+    'list_documents',
+    'List the Dadaki documents the person has open right now, most recently focused first. Every tool acts on the most recently focused one unless you pick another with use_document. Call this when they mention a document by name, or when several are open.',
+    {},
+    async () => {
+        if (typeof pairable.documents !== 'function') {
+            return {
+                mode: pairable.mode,
+                note: 'Bridge mode drives the single editor tab attached to this machine; there is nothing to choose between.',
+            };
+        }
+        const documents = await pairable.documents();
+        const picked = pairable.pinnedDocument;
+        return {
+            following: picked
+                ? `the document you picked: ${picked.title ?? 'Untitled'} (${picked.id})`
+                : 'the most recently focused document',
+            documents: documents.map((d) => ({ ...d, picked: d.id === picked?.id })),
+            ...(documents.length === 0
+                ? { note: 'No document is open. Ask the person to open one in Dadaki.' }
+                : {}),
+        };
+    },
+);
+
+tool(
+    'use_document',
+    'Choose which open Dadaki document later tools act on, by an id from list_documents. Omit the id to go back to following whichever document the person most recently focused (the default).',
+    { id: z.string().optional().describe('An id from list_documents; omit to follow focus') },
+    async (a) => {
+        if (typeof pairable.pin !== 'function') {
+            throw new Error(
+                'bridge mode drives the single editor tab attached to this machine; there is nothing to choose between.',
+            );
+        }
+        await pairable.pin(a.id);
+        const scene = await session.call<SceneDescription>('describe');
+        return {
+            following: a.id ? `document ${a.id}` : 'the most recently focused document',
+            ...summarizeForConnect(scene),
+        };
     },
 );
 

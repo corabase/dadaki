@@ -52,10 +52,12 @@ export type {
 export type { BridgeCredentials, BridgeHandle, BridgeOptions } from './agent_bridge';
 export {
     clearBridgeCredentials,
+    clearTabRelayToken,
     connectAgentBridge,
     newBridgeToken,
     readBridgeCredentials,
     saveBridgeCredentials,
+    tabRelayToken,
 } from './agent_bridge';
 export type { AnalyticsSink } from './analytics';
 export { logAppEvent, registerAnalyticsSink } from './analytics';

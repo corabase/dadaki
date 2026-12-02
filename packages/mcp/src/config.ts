@@ -33,28 +33,115 @@ const REMOVED_MODES = ['headless', 'headful'] as const;
 const DEFAULT_BRIDGE_PORT = 7331;
 
 /**
- * Where the bridge token is remembered, outside any repo so it is never
- * committed. A token regenerated per run would reject the previously attached
- * tab on every restart, which makes bridge mode unusable in practice: the
- * whole point is that you attach once and forget about it.
+ * Where this machine keeps what it knows about Dadaki, outside any repo so it
+ * is never committed. `DADAKI_MCP_HOME` moves it, which is how the tests keep
+ * their throwaway credentials out of a real home directory.
  */
-const TOKEN_FILE = join(homedir(), '.dadaki', 'agent-bridge.json');
+function dadakiHome(): string {
+    return process.env.DADAKI_MCP_HOME || join(homedir(), '.dadaki');
+}
 
 /**
- * Remember a token that came from somewhere else — a claimed pairing code.
- *
- * Without this, `connect` would work for one session and the next restart would
- * silently go back to the old token and report "no editor attached", which is
- * the confusing failure the pairing flow exists to remove.
+ * The bridge token (and, for older pairings, a relay tab token). A token
+ * regenerated per run would reject the previously attached tab on every
+ * restart, which makes bridge mode unusable in practice: the whole point is
+ * that you attach once and forget about it.
+ */
+const tokenFile = () => join(dadakiHome(), 'agent-bridge.json');
+
+/**
+ * Paired agent keys, one per deployment. A key is a long-lived credential for
+ * the account that paired it, so it lives in its own owner-only file, and it is
+ * keyed by origin so pairing with staging never overwrites production.
+ */
+export const credentialsFile = () => join(dadakiHome(), 'credentials.json');
+
+/** Write a secret file: owner-only directory, owner-only file. */
+function writeSecret(file: string, value: unknown) {
+    mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
+    writeFileSync(file, `${JSON.stringify(value, null, 2)}\n`, { mode: 0o600 });
+    // writeFileSync's mode only applies when it creates the file.
+    chmodSync(file, 0o600);
+}
+
+/** What a successful pairing leaves on this machine. */
+export interface PairedAgent {
+    agentKey: string;
+    agentId?: string;
+    label?: string;
+    pairedAt?: string;
+}
+
+interface CredentialsFile {
+    version: 1;
+    relay: Record<string, PairedAgent>;
+}
+
+/** `https://dadaki.com/` and `https://dadaki.com` are the same deployment. */
+export function originKey(origin: string): string {
+    try {
+        return new URL(origin).origin;
+    } catch {
+        return origin.replace(/\/+$/, '');
+    }
+}
+
+function readCredentials(): CredentialsFile {
+    try {
+        const raw = JSON.parse(readFileSync(credentialsFile(), 'utf8')) as Partial<CredentialsFile>;
+        if (raw && typeof raw.relay === 'object' && raw.relay) {
+            return { version: 1, relay: raw.relay };
+        }
+    } catch {
+        // Not paired yet, or unreadable: either way, nothing to use.
+    }
+    return { version: 1, relay: {} };
+}
+
+/** The key this machine holds for a deployment, if it has paired with it. */
+export function loadAgentKey(origin: string): PairedAgent | undefined {
+    const found = readCredentials().relay[originKey(origin)];
+    return found?.agentKey ? found : undefined;
+}
+
+/** Remember a pairing, so every later server process starts already paired. */
+export function saveAgentKey(origin: string, agent: PairedAgent): boolean {
+    const creds = readCredentials();
+    creds.relay[originKey(origin)] = agent;
+    try {
+        writeSecret(credentialsFile(), creds);
+        return true;
+    } catch (err) {
+        console.error(
+            `[dadaki-mcp] paired, but could not save the key to ${credentialsFile()} ` +
+                `(${(err as Error).message}). The next session will need a code again.`,
+        );
+        return false;
+    }
+}
+
+/** Drop a key the deployment has told us is revoked. */
+export function forgetAgentKey(origin: string) {
+    const creds = readCredentials();
+    if (!creds.relay[originKey(origin)]) return;
+    delete creds.relay[originKey(origin)];
+    try {
+        writeSecret(credentialsFile(), creds);
+    } catch {
+        // Leaving a revoked key on disk is harmless: the relay refuses it.
+    }
+}
+
+/**
+ * Remember a token that came from somewhere else — a pairing code redeemed
+ * while signed out, which yields a token for one tab and no account key.
  */
 export function rememberToken(token: string) {
     try {
-        mkdirSync(dirname(TOKEN_FILE), { recursive: true });
-        writeFileSync(TOKEN_FILE, JSON.stringify({ token }, null, 2));
-        chmodSync(TOKEN_FILE, 0o600);
+        writeSecret(tokenFile(), { token });
     } catch (err) {
         console.error(
-            `[dadaki-mcp] connected, but could not save the token to ${TOKEN_FILE} ` +
+            `[dadaki-mcp] connected, but could not save the token to ${tokenFile()} ` +
                 `(${(err as Error).message}). You will need a fresh code after a restart.`,
         );
     }
@@ -62,20 +149,18 @@ export function rememberToken(token: string) {
 
 function persistentToken(): string {
     try {
-        const saved = JSON.parse(readFileSync(TOKEN_FILE, 'utf8')) as { token?: string };
+        const saved = JSON.parse(readFileSync(tokenFile(), 'utf8')) as { token?: string };
         if (saved.token) return saved.token;
     } catch {
         // No token yet (or an unreadable one) — mint a fresh one below.
     }
     const token = randomBytes(24).toString('hex');
     try {
-        mkdirSync(dirname(TOKEN_FILE), { recursive: true });
-        writeFileSync(TOKEN_FILE, JSON.stringify({ token }, null, 2));
         // Owner-only: it is a remote-control credential for your documents.
-        chmodSync(TOKEN_FILE, 0o600);
+        writeSecret(tokenFile(), { token });
     } catch (err) {
         console.error(
-            `[dadaki-mcp] could not persist the bridge token to ${TOKEN_FILE} ` +
+            `[dadaki-mcp] could not persist the bridge token to ${tokenFile()} ` +
                 `(${(err as Error).message}). Attached tabs will need re-attaching ` +
                 'after a restart.',
         );
@@ -179,8 +264,32 @@ export async function createTransport(
         // them. A browser on a public origin cannot reach loopback at all, so
         // this is the only arrangement that works against a deployment.
         const origin = cfg.url ?? 'https://dadaki.com';
-        const transport = new RelayTransport({ origin, token: cfg.token });
         const base = origin.replace(/\/+$/, '');
+        // A key from the environment wins (CI, a shared config); otherwise the
+        // one this machine saved the first time it paired.
+        const envKey = process.env.DADAKI_MCP_AGENT_KEY;
+        const saved = envKey ? { agentKey: envKey } : loadAgentKey(origin);
+        const transport = new RelayTransport({
+            origin,
+            token: cfg.token,
+            agentKey: saved?.agentKey,
+            onPaired: (agent) => {
+                if (!envKey) saveAgentKey(origin, agent);
+            },
+            onRevoked: () => {
+                if (!envKey) forgetAgentKey(origin);
+            },
+        });
+        if (saved) {
+            return {
+                transport,
+                notice:
+                    `[dadaki-mcp] relay mode — ${base}\n` +
+                    `[dadaki-mcp] paired${saved.label ? ` as "${saved.label}"` : ''}; tools act on the ` +
+                    'document you most recently focused\n' +
+                    '[dadaki-mcp] in Dadaki. No code needed. Revoke it from the agent menu in the editor header.',
+            };
+        }
         const live = await transport.attached();
         return {
             transport,
@@ -188,10 +297,9 @@ export async function createTransport(
                 `[dadaki-mcp] relay mode — ${base}\n` +
                 (live
                     ? '[dadaki-mcp] an editor is already attached to this session.\n'
-                    : `[dadaki-mcp] to attach: open a document at ${base}, click "Connect agent"\n` +
-                      '[dadaki-mcp] in the header, and give the agent the 8-character code (it\n' +
-                      '[dadaki-mcp] calls the `connect` tool with it). No URL or token needed.\n') +
-                '[dadaki-mcp] the tab stays attached across reloads until you clear it.',
+                    : `[dadaki-mcp] not paired yet. Once only: open a document at ${base}, click\n` +
+                      '[dadaki-mcp] "Connect agent", and give the agent the 8-character code (it calls\n' +
+                      '[dadaki-mcp] `connect`). Signed in, that pairing is remembered on this machine.\n'),
         };
     }
 
@@ -202,6 +310,16 @@ export async function createTransport(
     const base = cfg.url ?? 'http://localhost:5199/';
     const sep = base.includes('?') ? '&' : '?';
     const connectUrl = `${base}${sep}agentBridge=${port}&token=${cfg.token}`;
+    // What a call says when no tab is attached. A browser that attached once
+    // keeps the credentials and reattaches by itself, so for most people the
+    // fix is just "open the editor"; the URL is only for a first attach.
+    transport.attachHint =
+        `no editor tab is attached. Ask the person to open their local editor (${base}). A tab ` +
+        'that was attached once reattaches by itself; in a browser that never has, open this ' +
+        `URL once: ${connectUrl}`;
+    const shared = transport.isPeer
+        ? '[dadaki-mcp] (another dadaki-mcp holds this port; calls go through it to the same tab)\n'
+        : '';
 
     // A hosted editor cannot dial loopback — Chrome's Local Network Access
     // checks block it — so the bridge is the wrong mode against one, and
@@ -233,7 +351,8 @@ export async function createTransport(
         transport,
         notice:
             `[dadaki-mcp] bridge mode — listening on 127.0.0.1:${port}\n` +
-            '[dadaki-mcp] open your editor with this URL to attach it:\n' +
+            shared +
+            '[dadaki-mcp] open your editor with this URL to attach it (once per browser):\n' +
             `\n    ${connectUrl}\n\n` +
             '[dadaki-mcp] the tab stays attached across reloads until you clear it.' +
             warning,

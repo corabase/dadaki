@@ -17,7 +17,7 @@
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import puppeteer from 'puppeteer';
-import { APP_DIST, CHROME_ARGS, freePort, SERVER_ARGV, serveStatic } from './harness.ts';
+import { APP_DIST, CHROME_ARGS, freePort, SERVER_ARGV, serveStatic, testEnv } from './harness.ts';
 
 const TOKEN = 'smoke-test-token';
 
@@ -56,6 +56,7 @@ try {
     await client.connect(
         new StdioClientTransport({
             command: process.execPath,
+            env: testEnv(),
             args: [...SERVER_ARGV, '--mode', 'bridge', '--port', String(port), '--token', TOKEN],
         }),
     );

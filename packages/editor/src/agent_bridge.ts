@@ -161,6 +161,96 @@ export function newBridgeToken(): string {
     return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
 }
 
+const TAB_TOKEN_KEY = 'dadaki.agentRelayTab';
+const TAB_CHANNEL = 'dadaki.agentRelayTab';
+
+/**
+ * Does another open tab already hold `token`? A duplicated tab inherits its
+ * original's sessionStorage, token and all, and two tabs draining one queue
+ * would split an agent's calls between two documents at random.
+ */
+function heldElsewhere(token: string): Promise<boolean> {
+    if (typeof BroadcastChannel === 'undefined') return Promise.resolve(false);
+    return new Promise((resolve) => {
+        const ch = new BroadcastChannel(TAB_CHANNEL);
+        const done = (held: boolean) => {
+            clearTimeout(timer);
+            ch.close();
+            resolve(held);
+        };
+        const timer = setTimeout(() => done(false), 150);
+        ch.onmessage = (e) => {
+            if (e.data?.type === 'mine' && e.data.token === token) done(true);
+        };
+        ch.postMessage({ type: 'who', token });
+    });
+}
+
+/** Answer other tabs asking whether this tab holds its token. Once per page. */
+let answering: BroadcastChannel | null = null;
+/** The token this page answers for. Asking about it again is not a duplicate. */
+let answeringFor: string | null = null;
+function answerFor(token: string) {
+    answeringFor = token;
+    if (typeof BroadcastChannel === 'undefined') return;
+    answering?.close();
+    answering = new BroadcastChannel(TAB_CHANNEL);
+    answering.onmessage = (e) => {
+        if (e.data?.type === 'who' && e.data.token === token) {
+            answering?.postMessage({ type: 'mine', token });
+        }
+    };
+}
+
+/**
+ * This tab's relay token: one per browser tab, kept across reloads of that
+ * tab, minted the first time it is needed.
+ *
+ * Per TAB, not per browser. Relay credentials used to live in localStorage,
+ * which every tab shares, so two open documents drained one queue and an
+ * agent's calls landed in whichever happened to ask first. A host that routes
+ * by account (the hosted app's pair-once flow) needs every tab to be its own
+ * session, so it can send calls to the one the person last looked at.
+ *
+ * `adopt` hands in a token that came from elsewhere — a `?agentBridge=cloud`
+ * URL, or a relay credential stored by an older version in localStorage —
+ * which then becomes this tab's, and stops being every tab's.
+ */
+export async function tabRelayToken(adopt?: string): Promise<string> {
+    let token: string | null = adopt ?? null;
+    try {
+        token ??= sessionStorage.getItem(TAB_TOKEN_KEY);
+    } catch {
+        // Storage disabled: a fresh token per load still works, it just does
+        // not survive a reload.
+    }
+    // This page's own answering channel would reply to its own question, so a
+    // token it already holds is never "held elsewhere".
+    const ask = !adopt && token !== null && token !== answeringFor;
+    if (!token || !/^[0-9a-f]{48}$/.test(token) || (ask && (await heldElsewhere(token)))) {
+        token = newBridgeToken();
+    }
+    try {
+        sessionStorage.setItem(TAB_TOKEN_KEY, token);
+    } catch {
+        // As above.
+    }
+    answerFor(token);
+    return token;
+}
+
+/** Forget this tab's relay token, so the next one is fresh. */
+export function clearTabRelayToken() {
+    answering?.close();
+    answering = null;
+    answeringFor = null;
+    try {
+        sessionStorage.removeItem(TAB_TOKEN_KEY);
+    } catch {
+        // Nothing to do.
+    }
+}
+
 /** Remember credentials so a reload stays attached. */
 export function saveBridgeCredentials(creds: BridgeCredentials) {
     try {
