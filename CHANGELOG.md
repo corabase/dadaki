@@ -29,6 +29,10 @@ All notable changes to this project are documented here. The format follows
 
 ### MCP server
 
+Published on its own as `@dadaki/mcp` 1.0.0-beta.5: pairing once, bridge
+sessions sharing one tab, and tests kept out of `~/.dadaki`. Pairing once needs
+the matching relay, which dadaki.com runs from 2026-12-02.
+
 - **Pair once, then never read out a code again.** Every agent session starts
   a fresh server process, and each one met "no editor is attached" and asked
   for a new code, which minted a new tab token and orphaned the last pairing.
@@ -48,8 +52,8 @@ All notable changes to this project are documented here. The format follows
   fake token over the real one. Every server a test starts now uses a temporary
   `DADAKI_MCP_HOME`.
 
-Published on its own as `@dadaki/mcp` 1.0.0-beta.4, which brings it level with
-the rest of the project.
+Earlier, as `@dadaki/mcp` 1.0.0-beta.4, which brought it level with the rest
+of the project:
 
 - **`connect` answers with an outline of a large document, not all of it.** It
   returned the whole scene to prove the tab was there, and a real design is
