@@ -23,7 +23,7 @@
         "dadaki"
     ],
     "bin": {
-        "dadaki-mcp": "./dist/index.js"
+        "dadaki-mcp": "dist/index.js"
     },
     "files": [
         "dist",
