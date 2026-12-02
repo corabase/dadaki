@@ -15,7 +15,7 @@ older beta tags are not patched in place.
 **Please do not open a public issue for a security problem.**
 
 Use GitHub's private vulnerability reporting: go to the
-[Security tab](https://github.com/rebasepro/dadaki/security) and choose
+[Security tab](https://github.com/corabase/dadaki/security) and choose
 **Report a vulnerability**. That opens a private thread with the maintainers,
 and you can attach a proof of concept there without publishing it.
 

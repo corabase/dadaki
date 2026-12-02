@@ -9,7 +9,7 @@
  * somewhere quieter.
  *
  * Needs the cloud stack running (backend :3001, frontend :5200):
- *   cd cloud && rebase dev
+ *   cd cloud && cora dev
  *   node packages/mcp/smoke_relay.mjs
  *
  * Override the origins with RELAY_FRONTEND / RELAY_BACKEND to point at a

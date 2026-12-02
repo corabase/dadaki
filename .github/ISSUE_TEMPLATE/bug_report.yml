@@ -8,7 +8,7 @@ body:
         Thanks for the report. The single most useful thing you can attach is a
         file that reproduces it — export the artwork and drop it in below.
 
-        Security problems go through [SECURITY.md](https://github.com/rebasepro/dadaki/blob/main/SECURITY.md)
+        Security problems go through [SECURITY.md](https://github.com/corabase/dadaki/blob/main/SECURITY.md)
         instead, not this form.
 
   - type: textarea

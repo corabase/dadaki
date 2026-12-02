@@ -7,11 +7,11 @@
     "homepage": "https://dadaki.com",
     "repository": {
         "type": "git",
-        "url": "git+https://github.com/rebasepro/dadaki.git",
+        "url": "git+https://github.com/corabase/dadaki.git",
         "directory": "packages/editor"
     },
     "bugs": {
-        "url": "https://github.com/rebasepro/dadaki/issues"
+        "url": "https://github.com/corabase/dadaki/issues"
     },
     "keywords": [
         "vector",

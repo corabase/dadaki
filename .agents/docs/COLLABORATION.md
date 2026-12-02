@@ -7,7 +7,7 @@ Status of Figma-style multiplayer, and the concrete path to finish it.
 | Layer | Where | State |
 |---|---|---|
 | **Collision-free identity** | `engine/src/lib.rs` (`make_id(site,counter)`) | Shipped. `id = (site<<22) \| counter`; site 0 == legacy numbering. Two live sessions with distinct sites can never mint the same id. See `collab-identity` memory. |
-| **Presence transport** | `cloud/frontend/src/lib/collab.ts` | Shipped. Rebase SDK realtime channel: roster (who's here), site claiming against the roster, `saved` broadcast, and now `cursor` broadcast. |
+| **Presence transport** | `cloud/frontend/src/lib/collab.ts` | Shipped. Corabase SDK realtime channel: roster (who's here), site claiming against the roster, `saved` broadcast, and now `cursor` broadcast. |
 | **Live cursors + selection** | `packages/editor/src/presence.ts` (`PresenceController`) + cloud wiring in `EditorView.tsx` | Shipped (editor side unit-tested + verified; network round-trip needs a two-client smoke test). Peer cursors render as a DOM overlay tracking pan/zoom. |
 
 The editor exposes `editor.presence`: `setPeers(peers)` in, `onLocalPresence(cb)`

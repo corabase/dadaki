@@ -79,7 +79,7 @@ export class RelayTransport implements EditorTransport {
 
     constructor(opts: RelayTransportOptions) {
         this.opts = opts;
-        // /api/functions/… because the relay ships as a Rebase custom function
+        // /api/functions/… because the relay ships as a Corabase custom function
         // — the only backend code the managed runtime's bundle carries.
         this.base = `${opts.origin.replace(/\/+$/, '')}/api/functions/agent-bridge`;
     }

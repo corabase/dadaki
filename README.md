@@ -43,7 +43,7 @@ browser. `pnpm build` produces a static bundle; `pnpm preview` serves it.
 | `pnpm test`      | Unit tests (vitest)                                                 |
 | `pnpm check`     | Typecheck                                                           |
 | `pnpm lint` / `pnpm format` | Biome lint / format                                      |
-| `pnpm dev:cloud` | The hosted app **if** you have the separate `cloud/` repo checked out locally (backend + frontend via Rebase). Not part of this repo. |
+| `pnpm dev:cloud` | The hosted app **if** you have the separate `cloud/` repo checked out locally (backend + frontend via Corabase). Not part of this repo. |
 
 > **pnpm version:** the repo pins pnpm **11.9.0** exactly, via the standard
 > `packageManager` field — corepack fetches that version for you, so any recent

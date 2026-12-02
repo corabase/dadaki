@@ -339,7 +339,7 @@ function connectRelay(
     opts: BridgeOptions,
 ): BridgeHandle {
     const { onStatus, maxRetryMs = 10_000 } = opts;
-    // The relay is a Rebase custom function, so it is mounted under
+    // The relay is a Corabase custom function, so it is mounted under
     // /api/functions — not at the top level. It has to be: the managed runtime
     // only ships config/, backend/functions/ and the generated schema, so a
     // route mounted anywhere else exists in dev and 404s in production.
