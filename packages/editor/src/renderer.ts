@@ -18,11 +18,13 @@ import { cornerRadiusHandles } from './corner_handles';
 import { dashIntervals } from './dash';
 import { neighborGaps } from './equal_spacing';
 import {
-    buildFontProvider,
+    type FontProviderState,
     getFontData,
+    getFontDataForWeight,
     isFontLoaded,
     loadGoogleFontData,
     onFontLoaded,
+    updateFontProvider,
 } from './fonts';
 import type { Cubic } from './mesh_geom';
 import {
@@ -116,6 +118,57 @@ class BinaryReader {
         this.offset = (this.offset + 3) & ~3;
         return this.decoder.decode(bytes);
     }
+}
+
+/**
+ * CanvasKit handles that stay valid for as long as they are keyed right, whatever
+ * else in the scene is edited. An edit therefore only sweeps out what no recent
+ * frame drew with, instead of making the next frame rebuild every one of them.
+ */
+class HandleCache<K, V extends { delete(): void }> {
+    private entries = new Map<K, { value: V; used: number }>();
+    /** Frames an unused handle survives. Enough for a sprite bake or an export
+     *  in between; few enough that dragging a gradient stop, which mints a new
+     *  shader per frame, doesn't pile them up. */
+    private static readonly MAX_AGE = 30;
+
+    get(key: K, frame: number): V | undefined {
+        const entry = this.entries.get(key);
+        if (entry) entry.used = frame;
+        return entry?.value;
+    }
+
+    set(key: K, value: V, frame: number) {
+        this.entries.get(key)?.value.delete();
+        this.entries.set(key, { value, used: frame });
+    }
+
+    delete(key: K) {
+        this.entries.get(key)?.value.delete();
+        this.entries.delete(key);
+    }
+
+    sweep(frame: number) {
+        for (const [key, entry] of this.entries) {
+            if (frame - entry.used > HandleCache.MAX_AGE) this.delete(key);
+        }
+    }
+
+    clear() {
+        for (const entry of this.entries.values()) entry.value.delete();
+        this.entries.clear();
+    }
+}
+
+/** A node's CanvasKit path plus the geometry it was built from. */
+interface CachedPath {
+    path: Path;
+    fillRule: number;
+    /** The record's raw geometry payload, to tell an edited node from the rest. */
+    geometry: Uint32Array;
+    /** `_geometryGen` this was last known to match the scene at. */
+    gen: number;
+    delete(): void;
 }
 
 import type { InputManager } from './input';
@@ -285,12 +338,26 @@ export class Renderer {
      * abutting fills that a single-sample, per-shape-AA raster leaves behind.
      */
     private _exportNoAA = false;
+    private _destroyed = false;
+    /** Between `webglcontextlost` and `webglcontextrestored`: nothing GPU-backed
+     *  exists, so nothing may be drawn or allocated. */
+    private _contextLost = false;
+    private _unsubscribeFonts: (() => void) | null = null;
 
     // ─── Path object cache (avoid rebuilding CanvasKit paths every frame) ───
-    private _pathCache: Map<
+    // Survives edits: each entry remembers its geometry, and after an edit is
+    // compared against the stream once before it is drawn again.
+    private _pathCache = new HandleCache<number, CachedPath>();
+    /** Bumped by every edit that may have changed some node's geometry. */
+    private _geometryGen = 0;
+    /** Frames that decoded a real command stream — the clock the handle caches
+     *  age by. Replayed and blitted frames touch no cache, so don't count. */
+    private _contentFrame = 0;
+    /** Local bounds of selected paths' resolved outlines (see getPathLocalBounds). */
+    private _pathBoundsMemo = new Map<
         number,
-        { path: ReturnType<CanvasKit['Path']['prototype']['copy']>; fillRule: number }
-    > = new Map();
+        { minX: number; minY: number; maxX: number; maxY: number }
+    >();
 
     // Geometric-clip paths (mask_type 2), already node-transformed, keyed by
     // node id — building one costs a path copy + transform in wasm, which
@@ -300,7 +367,7 @@ export class Renderer {
     /** Typefaces built from loaded font data, for text-on-path RSXform layout. */
     private _typefaceCache = new Map<
         string,
-        ReturnType<CanvasKit['Typeface']['MakeFreeTypeFaceFromData']> | null
+        NonNullable<ReturnType<CanvasKit['Typeface']['MakeFreeTypeFaceFromData']>>
     >();
 
     // ─── Drag-layer cache ───
@@ -327,6 +394,11 @@ export class Renderer {
     /** Ids (moving roots + full subtrees) re-recorded live during a cached drag. */
     private _dragSubtree: Set<number> | null = null;
     private _dragMovingRoots: number[] = [];
+    /** Set when the view moved under a running drag, which the snapshots don't
+     *  survive: the roots to snapshot around again, and the view last seen, so
+     *  that happens once the view has stopped moving. */
+    private _dragResume: { roots: number[]; zoom: number; panX: number; panY: number } | null =
+        null;
     /** Set while rendering the below/above snapshot passes. */
     private _dragSnapshotPass: 'below' | 'above' | null = null;
 
@@ -409,14 +481,18 @@ export class Renderer {
     private static readonly SIMPLE_CLIP_MAX_POINTS = 256;
 
     // ─── Gradient shader cache ───
-    private _gradientCache: Map<string, ReturnType<CanvasKit['Shader']['MakeLinearGradient']>> =
-        new Map();
+    private _gradientCache = new HandleCache<string, Shader>();
     // Decoded images keyed by engine image id. Images are immutable and
     // content-addressed, so an id maps to stable bytes for the life of a
     // document — the cache survives edits/undo and is only cleared on a full
     // document replacement (clearImageCache), where ids may be reused.
     private _imageCache: Map<number, ReturnType<CanvasKit['MakeImageFromEncoded']> | null> =
         new Map();
+    /** Mipmapped copies of the images drawn far below their own resolution. */
+    private _mipImageCache: Map<
+        number,
+        NonNullable<ReturnType<CanvasKit['MakeImageFromEncoded']>>
+    > = new Map();
     private _imagePaint: Paint | null = null;
     // Zoom-adaptive filter-tile overrides: engine image id → CanvasKit image
     // re-baked at `scale` px per SVG unit. When present, drawing uses this
@@ -432,16 +508,13 @@ export class Renderer {
     private _tileBakeTimer: number | null = null;
     private _tileBakeBusy = false;
     // Repeating image shaders for pattern fills, keyed by pattern signature.
-    private _patternShaderCache: Map<
-        string,
-        ReturnType<CanvasKit['Shader']['MakeLinearGradient']> | null
-    > = new Map();
+    private _patternShaderCache = new HandleCache<string, Shader>();
     // Effect (blur/shadow) ImageFilters, cached by effect signature — built once
-    // and reused across frames (cleared on invalidateRenderCaches).
-    private _effectFilterCache: Map<
+    // and reused across frames.
+    private _effectFilterCache = new HandleCache<
         string,
-        ReturnType<CanvasKit['ImageFilter']['MakeBlur']> | null
-    > = new Map();
+        NonNullable<ReturnType<CanvasKit['ImageFilter']['MakeBlur']>>
+    >();
     private _effectPaint: Paint | null = null;
 
     // CanvasKit blend-mode lookup, indexed by our style enum (0 = Normal).
@@ -897,10 +970,11 @@ export class Renderer {
         this.initGL();
 
         // Re-render when a Google Font finishes loading so text appears correctly
-        onFontLoaded(() => {
-            // The cached provider doesn't know the new face — rebuild lazily.
-            this._fontProvider?.delete();
-            this._fontProvider = null;
+        this._unsubscribeFonts = onFontLoaded(() => {
+            // The cached provider doesn't know the new face — updated lazily.
+            this._fontsStale = true;
+            // Nor do text-on-path typefaces: one may stand in for this face.
+            this.clearTypefaces();
             // Any width measured before this point was measured against a
             // fallback face, so the selection frames drawn from it are stale.
             this._textWidthMemo.clear();
@@ -912,11 +986,20 @@ export class Renderer {
     /** Cached TypefaceFontProvider over every loaded face. Rebuilding it per
      *  text node per frame re-registered every font each time (O(text nodes ×
      *  faces) WASM churn); the set of loaded faces only changes via
-     *  onFontLoaded, which drops this cache. */
-    private _fontProvider: ReturnType<CanvasKit['TypefaceFontProvider']['Make']> | null = null;
-    private getFontProvider(): ReturnType<CanvasKit['TypefaceFontProvider']['Make']> | null {
-        if (!this._fontProvider) this._fontProvider = buildFontProvider(this.ck);
-        return this._fontProvider;
+     *  onFontLoaded, which marks this cache stale. */
+    private _fontProvider: FontProviderState | null = null;
+    private _fontsStale = true;
+    private getFontProvider(): FontProviderState['provider'] | null {
+        if (this._fontsStale) {
+            this._fontProvider = updateFontProvider(this.ck, this._fontProvider);
+            this._fontsStale = this._fontProvider === null;
+        }
+        return this._fontProvider?.provider ?? null;
+    }
+
+    private clearTypefaces() {
+        for (const tf of this._typefaceCache.values()) tf.delete();
+        this._typefaceCache.clear();
     }
 
     /** Signal that the scene or view changed and a new frame is needed. */
@@ -936,14 +1019,14 @@ export class Renderer {
         for (const cb of this.viewChangeCbs) cb();
     }
 
-    /** Invalidate all cached rendering resources. Call when the scene mutates. */
+    /** Call when the scene mutates and it isn't known which nodes changed: drops
+     *  everything baked from the old scene (picture, sprites, drag snapshots).
+     *  Paths, shaders and filters are checked against, or keyed by, what they
+     *  were built from, so the ones the edit didn't touch are kept. */
     invalidateRenderCaches() {
         this.invalidateScenePicture();
-        // Clear path cache
-        for (const entry of this._pathCache.values()) {
-            entry.path.delete();
-        }
-        this._pathCache.clear();
+        this._geometryGen++;
+        this._pathBoundsMemo.clear();
 
         for (const entry of this._clipPathCache.values()) entry.path.delete();
         this._clipPathCache.clear();
@@ -953,22 +1036,35 @@ export class Renderer {
         this.endDragLayerCache();
         this.invalidateAllGroupSprites();
 
-        // Clear gradient cache
-        for (const shader of this._gradientCache.values()) {
-            if (shader) shader.delete();
+        this.sweepContentCaches();
+
+        this._needsRender = true;
+    }
+
+    private sweepContentCaches() {
+        this._pathCache.sweep(this._contentFrame);
+        this._gradientCache.sweep(this._contentFrame);
+        this._effectFilterCache.sweep(this._contentFrame);
+        this._patternShaderCache.sweep(this._contentFrame);
+    }
+
+    /** Like invalidateRenderCaches, when the scene knows exactly which nodes'
+     *  own geometry or paint changed. Everything baked without them survives —
+     *  a drag's snapshots included, as long as it is the dragged nodes that
+     *  changed. */
+    invalidateNodeCaches(ids: ArrayLike<number>) {
+        this.invalidateScenePicture();
+        for (let i = 0; i < ids.length; i++) {
+            const id = ids[i];
+            this._pathCache.delete(id);
+            this._pathBoundsMemo.delete(id);
+            this._clipPathCache.get(id)?.path.delete();
+            this._clipPathCache.delete(id);
+            this.dropGroupSprite(id);
+            this.invalidateGroupSpriteFor(id);
+            if (this._dragLayer && !this._dragSubtree?.has(id)) this.endDragLayerCache();
         }
-        this._gradientCache.clear();
-
-        // Clear effect filter cache
-        for (const f of this._effectFilterCache.values()) {
-            if (f) f.delete();
-        }
-        this._effectFilterCache.clear();
-
-        // Clear pattern shaders (cheap to rebuild from the cached tile image).
-        for (const sh of this._patternShaderCache.values()) if (sh) sh.delete();
-        this._patternShaderCache.clear();
-
+        this.sweepContentCaches();
         this._needsRender = true;
     }
 
@@ -983,18 +1079,24 @@ export class Renderer {
                     `${e.kind}:${e.radius},${e.radiusY},${e.dx},${e.dy},${e.r},${e.g},${e.b},${e.a},${e.matrix?.join(',') ?? ''},${e.linearRGB ? 'L' : 'S'}`,
             )
             .join('|');
-        const cached = this._effectFilterCache.get(key);
-        if (cached !== undefined) return cached;
+        const cached = this._effectFilterCache.get(key, this._contentFrame);
+        if (cached) return cached;
         let filter: ReturnType<CanvasKit['ImageFilter']['MakeBlur']> | null = null;
+        // Each filter keeps its own reference to its input, so the handles of
+        // everything but the finished chain are ours to free.
+        const chain = (next: typeof filter) => {
+            filter?.delete();
+            filter = next;
+        };
         for (const e of effects) {
             if (e.kind === 0) {
                 const sx = Math.max(0, e.radius);
                 const sy = Math.max(0, e.radiusY);
-                filter = this.ck.ImageFilter.MakeBlur(sx, sy, this.ck.TileMode.Decal, filter);
+                chain(this.ck.ImageFilter.MakeBlur(sx, sy, this.ck.TileMode.Decal, filter));
             } else if (e.kind === 1) {
                 const s = Math.max(0, e.radius);
                 const color = this.ck.Color4f(e.r, e.g, e.b, e.a);
-                filter = this.ck.ImageFilter.MakeDropShadow(e.dx, e.dy, s, s, color, filter);
+                chain(this.ck.ImageFilter.MakeDropShadow(e.dx, e.dy, s, s, color, filter));
             } else if (e.kind === 2 && e.matrix && e.matrix.length === 20) {
                 const cf = this.ck.ColorFilter.MakeMatrix(e.matrix);
                 if (e.linearRGB) {
@@ -1002,17 +1104,17 @@ export class Renderer {
                     // Compose: sRGB→linear → matrix → linear→sRGB
                     const toLinear = this.ck.ColorFilter.MakeSRGBToLinearGamma();
                     const toSRGB = this.ck.ColorFilter.MakeLinearToSRGBGamma();
-                    const linearMatrix = this.ck.ColorFilter.MakeCompose(
-                        toSRGB,
-                        this.ck.ColorFilter.MakeCompose(cf, toLinear),
-                    );
-                    filter = this.ck.ImageFilter.MakeColorFilter(linearMatrix, filter);
+                    const inLinear = this.ck.ColorFilter.MakeCompose(cf, toLinear);
+                    const linearMatrix = this.ck.ColorFilter.MakeCompose(toSRGB, inLinear);
+                    chain(this.ck.ImageFilter.MakeColorFilter(linearMatrix, filter));
+                    for (const f of [toLinear, toSRGB, inLinear, linearMatrix]) f.delete();
                 } else {
-                    filter = this.ck.ImageFilter.MakeColorFilter(cf, filter);
+                    chain(this.ck.ImageFilter.MakeColorFilter(cf, filter));
                 }
+                cf.delete();
             }
         }
-        this._effectFilterCache.set(key, filter);
+        if (filter) this._effectFilterCache.set(key, filter, this._contentFrame);
         return filter;
     }
 
@@ -1024,8 +1126,10 @@ export class Renderer {
             if (img) img.delete();
         }
         this._imageCache.clear();
-        for (const sh of this._patternShaderCache.values()) if (sh) sh.delete();
+        for (const img of this._mipImageCache.values()) img.delete();
+        this._mipImageCache.clear();
         this._patternShaderCache.clear();
+        this._pathCache.clear();
         // Adaptive filter tiles and group sprites belong to the outgoing
         // document too.
         for (const t of this._adaptiveTiles.values()) t.img.delete();
@@ -1057,10 +1161,10 @@ export class Renderer {
         transform: number[],
     ): ReturnType<CanvasKit['Shader']['MakeLinearGradient']> | null {
         const key = `${imageId}|${width}|${height}|${transform.join(',')}`;
-        const cached = this._patternShaderCache.get(key);
-        if (cached !== undefined) return cached;
+        const cached = this._patternShaderCache.get(key, this._contentFrame);
+        if (cached) return cached;
         const img = this.getImage(imageId);
-        let shader: ReturnType<CanvasKit['Shader']['MakeLinearGradient']> | null = null;
+        let shader: Shader | null = null;
         if (img && img.width() > 0 && img.height() > 0 && width > 0 && height > 0) {
             const sx = width / img.width(),
                 sy = height / img.height();
@@ -1075,7 +1179,7 @@ export class Renderer {
                 m,
             );
         }
-        this._patternShaderCache.set(key, shader);
+        if (shader) this._patternShaderCache.set(key, shader, this._contentFrame);
         return shader;
     }
 
@@ -1086,9 +1190,12 @@ export class Renderer {
         w: number,
         h: number,
         alpha: number,
-        pixelated = false,
+        pixelated: boolean,
+        blend: Parameters<Paint['setBlendMode']>[0],
     ) {
         let img = this.getImage(imageId);
+        const m = canvas.getTotalMatrix(); // row-major 3×3
+        const devScale = Math.max(Math.hypot(m[0], m[3]), Math.hypot(m[1], m[4]));
 
         // Zoom-adaptive filter tiles: draw the re-baked bitmap when one
         // exists, and queue a re-bake when the on-screen scale has drifted
@@ -1104,8 +1211,6 @@ export class Renderer {
             // sprite is the only place a cached group's tiles are drawn), but
             // not from PNG exports.
             if (!this._exporting || this._spriteBakeRootId !== null) {
-                const m = canvas.getTotalMatrix(); // row-major 3×3
-                const devScale = Math.max(Math.hypot(m[0], m[3]), Math.hypot(m[1], m[4]));
                 const cur = baked ? baked.scale : tileSrc.baseScale;
                 const want = Math.min(Math.max(devScale, tileSrc.baseScale), maxTileScale(tileSrc));
                 if (want > cur * 1.4 || want < cur / 2.5) {
@@ -1119,6 +1224,7 @@ export class Renderer {
         const ip = this._imagePaint;
         ip.setShader(null);
         ip.setStyle(this.ck.PaintStyle.Fill);
+        ip.setBlendMode(blend);
         const dst = this.ck.XYWHRect(0, 0, w, h);
         if (img) {
             ip.setColor(this.ck.Color4f(1, 1, 1, 1));
@@ -1137,6 +1243,28 @@ export class Renderer {
                     this.ck.MipmapMode.None,
                     ip,
                 );
+            } else if (!tileSrc && devScale * w <= img.width() / 2) {
+                // The cubic below reads four source pixels a side whatever the
+                // scale, so from half size down it skips pixels and thin lines
+                // drop out of the image. Mipmaps average all of them.
+                let mip = this._mipImageCache.get(imageId);
+                if (!mip) {
+                    mip = img.makeCopyWithDefaultMipmaps();
+                    this._mipImageCache.set(imageId, mip);
+                }
+                // Not drawImageRect: Skia ignores mipmaps when it has to keep
+                // its samples inside a source rect.
+                canvas.save();
+                canvas.scale(w / img.width(), h / img.height());
+                canvas.drawImageOptions(
+                    mip,
+                    0,
+                    0,
+                    this.ck.FilterMode.Linear,
+                    this.ck.MipmapMode.Linear,
+                    ip,
+                );
+                canvas.restore();
             } else {
                 // Mitchell cubic so a zoomed raster / filter tile up-scales
                 // smoothly instead of showing blocky pixels.
@@ -1147,6 +1275,7 @@ export class Renderer {
             ip.setColor(this.ck.Color4f(1, 0, 1, 0.6 * alpha));
             canvas.drawRect(dst, ip);
         }
+        ip.setBlendMode(this.ck.BlendMode.SrcOver); // shared with the sprite and snapshot blits
     }
 
     /** Debounce tile re-bakes until the zoom has settled (~160 ms without a
@@ -1192,6 +1321,7 @@ export class Renderer {
                 }
                 const bitmap = await rasterizeAdaptiveTile(src, scale);
                 if (!bitmap) continue;
+                if (this._destroyed) return; // destroyed while the browser rasterized
                 const ckImg = this.ck.MakeImageFromCanvasImageSource(bitmap);
                 if (!ckImg) continue;
                 if (prev) prev.img.delete();
@@ -1248,7 +1378,9 @@ export class Renderer {
                 // cannot multiply two channels; MakeLuma is Skia's own
                 // luminance-to-alpha, defined per the SVG spec and evaluated on
                 // premultiplied colour, which is exactly this product.
-                this._lumaPaint.setColorFilter(this.ck.ColorFilter.MakeLuma());
+                const luma = this.ck.ColorFilter.MakeLuma();
+                this._lumaPaint.setColorFilter(luma);
+                luma.delete();
             }
             canvas.saveLayer(this._lumaPaint, bounds ?? undefined);
         } else {
@@ -1309,6 +1441,20 @@ export class Renderer {
         const rootSet = new Set(roots);
         if (!movingIds.every((id) => rootSet.has(id))) return false;
 
+        // Text that flows along a path being moved moves with it, wherever the
+        // text node itself sits — it can't be part of the static snapshots.
+        const links = this.scene.getTextPathLinks();
+        if (links.size > 0) {
+            const subtree = this.collectSubtree(movingIds);
+            for (const [textId, pathId] of links) {
+                if (subtree.has(pathId) && !subtree.has(textId)) return false;
+            }
+        }
+
+        // Recomputing a stale boolean outline invalidates caches, the subset of
+        // the snapshot being taken included — so do that before taking any.
+        this.scene.recomputeDirtyBooleanGroups(this.ck);
+
         const moving = new Set(movingIds);
         let minMovingIdx = Infinity;
         roots.forEach((r, i) => {
@@ -1358,6 +1504,7 @@ export class Renderer {
      *  grows during an Alt clone-drag: originals stay put but aren't in the
      *  snapshots, and the clones move). No-op when unchanged. */
     setDragMovingRoots(movingIds: number[]) {
+        if (this._dragResume) this._dragResume.roots = [...movingIds];
         if (!this._dragLayer) return;
         if (
             movingIds.length === this._dragMovingRoots.length &&
@@ -1379,11 +1526,29 @@ export class Renderer {
         }
         this._dragSubtree = null;
         this._dragMovingRoots = [];
+        this._dragResume = null;
+    }
+
+    /** The snapshots hold the view they were taken in and nothing beyond it, so
+     *  panning or zooming mid-drag would show blank where they end. Draw the
+     *  scene in full while the view moves, and snapshot again once it stops. */
+    private syncDragLayerToView() {
+        const view = { zoom: this.zoom, panX: this.pan.x, panY: this.pan.y };
+        const same = (o: typeof view) =>
+            o.zoom === view.zoom && o.panX === view.panX && o.panY === view.panY;
+        if (this._dragLayer) {
+            if (same(this._dragLayer)) return;
+            const roots = this._dragMovingRoots;
+            this.endDragLayerCache();
+            this._dragResume = { roots, ...view };
+        } else if (this._dragResume) {
+            if (same(this._dragResume)) this.beginDragLayerCache(this._dragResume.roots);
+            else Object.assign(this._dragResume, view);
+        }
     }
 
     /** Blit a drag-layer snapshot in WORLD space: the destination rect is the
-     *  world region the snapshot covered, so it lands correctly even if the
-     *  view panned (and merely scales if it zoomed) since the cache was built. */
+     *  world region the snapshot covered. */
     private drawDragLayerImage(
         canvas: Canvas,
         img: NonNullable<ReturnType<CanvasKit['MakeImageFromEncoded']>>,
@@ -1453,20 +1618,28 @@ export class Renderer {
      *  with an export-style state swap onto an offscreen GL surface. */
     private bakeGroupSprite(rootId: number): boolean {
         if (!this.surface || !this.scene.engine || this._exporting) return false;
-        const b = this.scene.getNodeBounds(rootId);
+        const b = this.scene.getPaintBounds(rootId);
         const bw = b[2] - b[0];
         const bh = b[3] - b[1];
         if (!(bw > 0) || !(bh > 0)) return false;
-        // Pad for filter/stroke spill past the engine's geometry bounds.
+        // Pad for antialiasing, and for what the paint bounds can only estimate.
         const pad = Math.max(10, 0.05 * Math.max(bw, bh));
-        const x = b[0] - pad;
-        const y = b[1] - pad;
-        const w = bw + 2 * pad;
-        const h = bh + 2 * pad;
         const dpr = window.devicePixelRatio || 1;
-        const scale = Math.min(Math.max(0.05, this.zoom * dpr), this.spriteMaxScale(w, h));
-        const pxW = Math.max(1, Math.ceil(w * scale));
-        const pxH = Math.max(1, Math.ceil(h * scale));
+        const wanted = Math.max(0.05, this.zoom * dpr);
+        const scale = Math.min(wanted, this.spriteMaxScale(bw + 2 * pad, bh + 2 * pad));
+        // Start on a screen pixel, so at this zoom each of the sprite's pixels
+        // lands on exactly one. Between pixels, text went soft the moment the
+        // sprite replaced the drawing.
+        const origin = (v: number, pan: number) =>
+            (Math.floor((v * this.zoom + pan) * dpr) / dpr - pan) / this.zoom;
+        const x = origin(b[0] - pad, this.pan.x);
+        const y = origin(b[1] - pad, this.pan.y);
+        const pxW = Math.max(1, Math.ceil((b[2] + pad - x) * scale));
+        const pxH = Math.max(1, Math.ceil((b[3] + pad - y) * scale));
+        // The box those whole pixels cover, not the one asked for: drawn into
+        // that, the picture would be squeezed by the rounding.
+        const w = pxW / scale;
+        const h = pxH / scale;
         const ckAny = this.ck as unknown as Record<string, CallableFunction>;
         const surface = ckAny.MakeRenderTarget(this.grContext, pxW, pxH) as Surface | null;
         if (!surface) return false;
@@ -1562,14 +1735,15 @@ export class Renderer {
         ip.setStyle(this.ck.PaintStyle.Fill);
         ip.setColor(this.ck.Color4f(1, 1, 1, 1));
         ip.setAlphaf(1);
-        // Mitchell cubic resample so any residual up/down-scale of the sprite is
-        // smooth, never blocky (nearest-neighbour reads as "pixelated").
+        // Cubic resample so any residual up/down-scale of the sprite is smooth,
+        // never blocky (nearest-neighbour reads as "pixelated"). Catmull-Rom
+        // rather than Mitchell, which blurs even when there is nothing to scale.
         canvas.drawImageRectCubic(
             sprite.img,
             this.ck.XYWHRect(0, 0, sprite.img.width(), sprite.img.height()),
             this.ck.XYWHRect(sprite.x, sprite.y, sprite.w, sprite.h),
-            1 / 3,
-            1 / 3,
+            0,
+            1 / 2,
             ip,
         );
         if (delta) canvas.restore();
@@ -1642,7 +1816,7 @@ export class Renderer {
                 this.dropGroupSprite(rootId); // drop any sprite baked before this guard
                 continue;
             }
-            const b = this.scene.getNodeBounds(rootId);
+            const b = this.scene.getPaintBounds(rootId);
             if (b[2] < vMinX || b[0] > vMaxX || b[3] < vMinY || b[1] > vMaxY) continue;
             if (!this._groupSprites.has(rootId)) {
                 const size = this.collectSubtree([rootId]).size;
@@ -1720,12 +1894,11 @@ export class Renderer {
     }
 
     private initGL() {
-        // CanvasKit's GetWebGLContext/MakeGrContext aren't in public typings
-        const ckAny = this.ck as unknown as Record<string, CallableFunction>;
-        this.glContext = ckAny.GetWebGLContext(this.canvas) as number;
-        this.grContext = ckAny.MakeGrContext(this.glContext);
+        this.createContext();
         this.onResize();
-        window.addEventListener('resize', () => this.onResize());
+        window.addEventListener('resize', this._onWindowResize);
+        this.canvas.addEventListener('webglcontextlost', this._onContextLost);
+        this.canvas.addEventListener('webglcontextrestored', this._onContextRestored);
         // A window 'resize' fires only when the WINDOW changes size — not when
         // just the canvas's CSS box does (a side panel opening/closing, the
         // properties panel appearing on selection, any layout reflow). Without
@@ -1740,8 +1913,58 @@ export class Renderer {
         }
     }
 
+    private createContext() {
+        // CanvasKit's GetWebGLContext/MakeGrContext aren't in public typings
+        const ckAny = this.ck as unknown as Record<string, CallableFunction>;
+        this.glContext = ckAny.GetWebGLContext(this.canvas) as number;
+        this.grContext = ckAny.MakeGrContext(this.glContext);
+    }
+
+    /** Free the surface, everything that lives on the GPU with it, and the
+     *  context itself. */
+    private releaseContext() {
+        this.invalidateScenePicture(); // also drops the gesture raster
+        this.endDragLayerCache();
+        this.invalidateAllGroupSprites();
+        this.surface?.delete();
+        this.surface = null;
+        (this.grContext as { delete?: () => void } | null)?.delete?.();
+        this.grContext = null;
+        this.ck.deleteContext(this.glContext);
+        this.glContext = 0;
+    }
+
+    private _onWindowResize = () => this.onResize();
+
+    /** The browser took the GPU context away (driver reset, sleep, too many
+     *  contexts). Everything on it is gone; decoded images, paths and mesh
+     *  rasters live in CanvasKit's own memory and stay. */
+    private _onContextLost = (e: Event) => {
+        e.preventDefault(); // without this the browser never offers it back
+        if (this._contextLost) return;
+        this._contextLost = true;
+        const gr = this.grContext as { releaseResourcesAndAbandonContext?: () => void } | null;
+        gr?.releaseResourcesAndAbandonContext?.();
+        this.releaseContext();
+    };
+
+    private _onContextRestored = () => {
+        if (!this._contextLost || this._destroyed) return;
+        this._contextLost = false;
+        this.createContext();
+        this.onResize(); // no surface, so this makes one and draws
+        this._needsRender = true;
+    };
+
     destroy() {
+        if (this._destroyed) return;
+        this._destroyed = true;
         this.isRunning = false;
+        window.removeEventListener('resize', this._onWindowResize);
+        this.canvas.removeEventListener('webglcontextlost', this._onContextLost);
+        this.canvas.removeEventListener('webglcontextrestored', this._onContextRestored);
+        this._unsubscribeFonts?.();
+        this._unsubscribeFonts = null;
         if (this._resizeObserver) {
             this._resizeObserver.disconnect();
             this._resizeObserver = null;
@@ -1758,22 +1981,42 @@ export class Renderer {
             window.clearTimeout(this._viewGestureTimer);
             this._viewGestureTimer = null;
         }
-        this.invalidateScenePicture(); // also drops the gesture raster
-        this._fontProvider?.delete();
+        if (this._spriteBakeTimer !== null) {
+            window.clearTimeout(this._spriteBakeTimer);
+            this._spriteBakeTimer = null;
+        }
+        this.invalidateRenderCaches();
+        this._fontProvider?.provider.delete();
         this._fontProvider = null;
+        this.clearTypefaces();
         for (const t of this._adaptiveTiles.values()) t.img.delete();
         this._adaptiveTiles.clear();
         this._tileBakeQueue.clear();
-        if (this.paint) {
-            this.paint.delete();
-            this.paint = null;
-        }
-        if (this.surface) {
-            this.surface.delete();
-            this.surface = null;
-        }
         // Clean up cached CanvasKit objects
-        this.invalidateRenderCaches();
+        this._pathCache.clear();
+        this._gradientCache.clear();
+        this._effectFilterCache.clear();
+        this._patternShaderCache.clear();
+        for (const img of this._mipImageCache.values()) img.delete();
+        this._mipImageCache.clear();
+        for (const img of this._imageCache.values()) img?.delete();
+        this._imageCache.clear();
+        for (const entry of this._meshRasterCache.values()) this.deleteMeshRaster(entry);
+        this._meshRasterCache.clear();
+        this.paint?.delete();
+        this.paint = null;
+        this._maskPaint?.delete();
+        this._maskPaint = null;
+        this._lumaPaint?.delete();
+        this._lumaPaint = null;
+        this._effectPaint?.delete();
+        this._effectPaint = null;
+        this._imagePaint?.delete();
+        this._imagePaint = null;
+        this._meshPaint?.delete();
+        this._meshPaint = null;
+        this._clearPaint?.delete();
+        this._clearPaint = null;
         if (this._overlayPaints) {
             this._overlayPaints.selOutline.delete();
             this._overlayPaints.selHandleFill.delete();
@@ -1784,9 +2027,11 @@ export class Renderer {
             this._overlayPaints.artboardStroke.delete();
             this._overlayPaints = null;
         }
+        if (!this._contextLost) this.releaseContext();
     }
 
     onResize() {
+        if (this._destroyed || this._contextLost) return;
         try {
             const dpr = window.devicePixelRatio;
             const w = Math.round(this.canvas.clientWidth * dpr);
@@ -1984,6 +2229,7 @@ export class Renderer {
 
     render() {
         if (!this.surface || !this.scene.engine) return;
+        if (!this._exporting && this._dragSnapshotPass === null) this.syncDragLayerToView();
         // `canvas` is the CONTENT target: on a picture-record frame it is
         // swapped to a PictureRecorder canvas for the duration of the command
         // stream decode, then back. Everything before/after (grid, artboards,
@@ -2147,7 +2393,10 @@ export class Renderer {
         // so the cached outline the stream draws is current. Replay/blit frames
         // skip it: groups only go dirty on mutations, and a mutation
         // (changeCounter) invalidates both caches.
-        if (!scenePicReplayed && !viewBlitted) this.scene.recomputeDirtyBooleanGroups(this.ck);
+        if (!scenePicReplayed && !viewBlitted) {
+            this._contentFrame++;
+            this.scene.recomputeDirtyBooleanGroups(this.ck);
+        }
 
         // Group sprites are bypassed in export output (full-res vectors) and
         // in per-node visibility modes a baked image can't express (edit
@@ -2204,7 +2453,7 @@ export class Renderer {
             // below stays intact.
             view = Renderer.emptyRenderBuffer();
         } else if (needsSubset) {
-            let visibleIds = this.scene.getVisibleNodes(
+            let visibleIds = this.scene.getPaintedNodes(
                 viewportMinX,
                 viewportMinY,
                 viewportMaxX,
@@ -2567,7 +2816,7 @@ export class Renderer {
                 // source node entirely — the blue pen preview stands in for it, so
                 // it isn't doubled.
                 const nodeAlpha =
-                    this.inputManager?.penSourceNodeId === nodeId
+                    !exporting && this.inputManager?.penSourceNodeId === nodeId
                         ? 0
                         : dimTarget !== null && nodeId !== dimTarget
                           ? 0.3
@@ -2824,9 +3073,8 @@ export class Renderer {
                     if (effects.every((e) => e.kind === 0 || e.kind === 1)) {
                         const gb = this.peekGeometryBounds(nodeType, reader, cornerRadius, nodeId);
                         if (gb) {
-                            let pad = 2 / clipMaskDevScale; // AA fringe
-                            for (const st of strokes)
-                                if (st.paint.type !== 0) pad = Math.max(pad, st.width);
+                            // AA fringe, then whatever is drawn past the outline
+                            let pad = 2 / clipMaskDevScale + this.strokeSpill(nodeId, strokes);
                             for (const e of effects) {
                                 if (e.kind === 0) {
                                     pad += 3 * Math.max(e.radius, e.radiusY);
@@ -2864,6 +3112,8 @@ export class Renderer {
                 canvas.save();
                 canvas.concat(matrix);
 
+                const nodeBlend = this.ckBlendModes()[blendMode] ?? this.ck.BlendMode.SrcOver;
+
                 // Wrap the node's drawing in a filtered layer so blur/shadow
                 // apply to the composited result (fills + strokes + image).
                 let effectLayerOpen = false;
@@ -2872,6 +3122,10 @@ export class Renderer {
                     if (filter) {
                         if (!this._effectPaint) this._effectPaint = new this.ck.Paint();
                         this._effectPaint.setImageFilter(filter);
+                        // The layer is what meets the backdrop, so the node's
+                        // blend mode belongs to it. Set on the draws inside, it
+                        // would blend them with the empty layer: a no-op.
+                        this._effectPaint.setBlendMode(nodeBlend);
                         // Bound the filtered layer to the node's geometry plus
                         // the filter spill (3σ covers a gaussian's visible
                         // extent) and stroke width. An unbounded saveLayer
@@ -2889,21 +3143,17 @@ export class Renderer {
                                 nodeId,
                             );
                             if (gb) {
-                                let pad = 0;
-                                for (const st of strokes)
-                                    if (st.paint.type !== 0) pad = Math.max(pad, st.width);
-                                let spill = 0;
+                                // Effects stack, each on the previous one's
+                                // output, so their spills add up.
+                                let pad = this.strokeSpill(nodeId, strokes);
                                 for (const e of effects) {
                                     if (e.kind === 0) {
-                                        spill = Math.max(spill, 3 * Math.max(e.radius, e.radiusY));
+                                        pad += 3 * Math.max(e.radius, e.radiusY);
                                     } else {
-                                        spill = Math.max(
-                                            spill,
-                                            3 * e.radius + Math.max(Math.abs(e.dx), Math.abs(e.dy)),
-                                        );
+                                        pad +=
+                                            3 * e.radius + Math.max(Math.abs(e.dx), Math.abs(e.dy));
                                     }
                                 }
-                                pad += spill;
                                 layerBounds = this.ck.LTRBRect(
                                     gb[0] - pad,
                                     gb[1] - pad,
@@ -2920,11 +3170,10 @@ export class Renderer {
                 const startGeoOffset = reader.offset;
                 const geoSize = reader.view.getUint32(startGeoOffset, true);
 
-                // Apply blend mode (shared across fill + stroke passes)
-                const ckBlendModes = this.ckBlendModes();
-                if (blendMode > 0 && blendMode < ckBlendModes.length) {
-                    p.setBlendMode(ckBlendModes[blendMode]);
-                }
+                // Apply blend mode (shared across fill + stroke passes), unless
+                // the effect layer carries it for all of them.
+                const drawBlend = effectLayerOpen ? this.ck.BlendMode.SrcOver : nodeBlend;
+                p.setBlendMode(drawBlend);
 
                 // Image nodes (type 5) carry no fills/strokes — draw the raster
                 // and skip the fill/stroke passes.
@@ -2934,7 +3183,7 @@ export class Renderer {
                     const ih = reader.f32();
                     const imageId = reader.u32();
                     const pixelated = reader.u32() !== 0;
-                    this.drawImageNode(canvas, imageId, iw, ih, nodeAlpha, pixelated);
+                    this.drawImageNode(canvas, imageId, iw, ih, nodeAlpha, pixelated, drawBlend);
                     reader.offset = startGeoOffset + 4 + geoSize;
                 }
                 // Fill Pass(es)
@@ -3072,8 +3321,10 @@ export class Renderer {
 
                         p.setStyle(this.ck.PaintStyle.Stroke);
 
-                        // 0: Center, 1: Inner, 2: Outer
-                        if (st.alignment === 0) {
+                        // 0: Center, 1: Inner, 2: Outer. Glyphs have no path to
+                        // clip against here, so a text stroke is always centered.
+                        const alignment = nodeType === 4 ? 0 : st.alignment;
+                        if (alignment === 0) {
                             p.setStrokeWidth(st.width);
                         } else {
                             // Multiply by 2 because clip will hide half of it
@@ -3091,7 +3342,7 @@ export class Renderer {
                             p.setPathEffect(dashEffect);
                         }
 
-                        if (st.alignment === 1 || st.alignment === 2) {
+                        if (alignment === 1 || alignment === 2) {
                             // Need to parse geometry path to clip
                             const tempPath = this.getBinaryGeometryPath(
                                 nodeType,
@@ -3101,10 +3352,10 @@ export class Renderer {
                             );
                             if (tempPath) {
                                 canvas.save();
-                                if (st.alignment === 1) {
+                                if (alignment === 1) {
                                     // Inner
                                     canvas.clipPath(tempPath, this.ck.ClipOp.Intersect, true);
-                                } else if (st.alignment === 2) {
+                                } else if (alignment === 2) {
                                     // Outer
                                     canvas.clipPath(tempPath, this.ck.ClipOp.Difference, true);
                                 }
@@ -3687,7 +3938,7 @@ export class Renderer {
         for (const s of stops) {
             key += `|${s.offset},${s.r},${s.g},${s.b},${s.a}`;
         }
-        const cached = this._gradientCache.get(key);
+        const cached = this._gradientCache.get(key, this._contentFrame);
         if (cached) return cached;
 
         // spreadMethod → Skia TileMode: pad→Clamp, repeat→Repeat, reflect→Mirror.
@@ -3742,7 +3993,7 @@ export class Renderer {
                 localMatrix ?? undefined,
             );
         }
-        this._gradientCache.set(key, shader);
+        this._gradientCache.set(key, shader, this._contentFrame);
         return shader;
     }
 
@@ -3770,8 +4021,8 @@ export class Renderer {
                 return [-rx, -ry, rx, ry];
             }
             if (type === 0) {
-                const cached = this._pathCache.get(nodeId);
-                if (cached && nodeId > 0) {
+                const cached = this.getCachedPath(nodeId, reader, start);
+                if (cached) {
                     const b = cached.path.getBounds();
                     return [b[0], b[1], b[2], b[3]];
                 }
@@ -3827,8 +4078,16 @@ export class Renderer {
             w: number;
             h: number;
             bytes: number;
+            /** `_contentFrame` that last drew it. */
+            used: number;
         }
     >();
+    private static readonly MESH_CACHE_BYTES = 48 * 1024 * 1024;
+
+    private deleteMeshRaster(entry: { img: { delete(): void } | null; shader: Shader | null }) {
+        entry.shader?.delete();
+        entry.img?.delete();
+    }
 
     /**
      * While true, mesh rasters are built at reduced resolution. Set for the
@@ -3906,6 +4165,7 @@ export class Renderer {
         let entry = this._meshRasterCache.get(key);
         if (entry) {
             // Refresh LRU recency.
+            entry.used = this._contentFrame;
             this._meshRasterCache.delete(key);
             this._meshRasterCache.set(key, entry);
         } else {
@@ -3979,24 +4239,30 @@ export class Renderer {
                 this.ck.MipmapMode.None,
                 [bw / pw, 0, bx, 0, bh / ph, by, 0, 0, 1],
             );
-            entry = { img, shader, x: bx, y: by, w: bw, h: bh, bytes: pw * ph * 4 };
+            entry = {
+                img,
+                shader,
+                x: bx,
+                y: by,
+                w: bw,
+                h: bh,
+                bytes: pw * ph * 4,
+                used: this._contentFrame,
+            };
             this._meshRasterCache.set(key, entry);
-            // Evict by total bytes (the WASM heap pays for every cached
-            // raster — unbounded growth ends in a CanvasKit Aborted()) and
-            // keep a generous entry cap as a backstop.
+            // Evict by total bytes (the WASM heap pays for every cached raster —
+            // unbounded growth ends in a CanvasKit Aborted()), but never what
+            // this frame draws: with one mesh more than the cache holds, evicting
+            // the oldest throws out exactly the one needed next, and every frame
+            // re-rasterizes them all. It wouldn't free anything either, since the
+            // frame being recorded keeps its shaders alive.
             let total = 0;
             for (const e of this._meshRasterCache.values()) total += e.bytes;
-            while (
-                this._meshRasterCache.size > 1 &&
-                (total > 48 * 1024 * 1024 || this._meshRasterCache.size > 12)
-            ) {
-                const oldest = this._meshRasterCache.keys().next().value as string;
-                const evicted = this._meshRasterCache.get(oldest);
-                if (!evicted) break;
-                total -= evicted.bytes;
-                evicted.shader?.delete();
-                evicted.img?.delete();
-                this._meshRasterCache.delete(oldest);
+            for (const [oldKey, old] of this._meshRasterCache) {
+                if (total <= Renderer.MESH_CACHE_BYTES || old.used === this._contentFrame) break;
+                total -= old.bytes;
+                this.deleteMeshRaster(old);
+                this._meshRasterCache.delete(oldKey);
             }
         }
         return entry.shader;
@@ -4072,6 +4338,32 @@ export class Renderer {
         }
     }
 
+    /** The record's raw geometry payload, whose size word is at `sizeOffset`. A
+     *  view into the frame's buffer: copy it to keep it. */
+    private geometryWords(reader: BinaryReader, sizeOffset: number): Uint32Array {
+        const size = reader.view.getUint32(sizeOffset, true);
+        const start = reader.view.byteOffset + sizeOffset + 4;
+        return new Uint32Array(reader.view.buffer as ArrayBuffer, start, size >> 2);
+    }
+
+    /** The cached path of a node, unless an edit has changed its geometry since. */
+    private getCachedPath(
+        nodeId: number,
+        reader: BinaryReader,
+        sizeOffset: number,
+    ): CachedPath | null {
+        const cached = nodeId > 0 ? this._pathCache.get(nodeId, this._contentFrame) : undefined;
+        if (!cached) return null;
+        if (cached.gen !== this._geometryGen) {
+            const now = this.geometryWords(reader, sizeOffset);
+            const was = cached.geometry;
+            if (now.length !== was.length) return null;
+            for (let i = 0; i < now.length; i++) if (now[i] !== was[i]) return null;
+            cached.gen = this._geometryGen;
+        }
+        return cached;
+    }
+
     private getBinaryGeometryPath(
         type: number,
         reader: BinaryReader,
@@ -4079,7 +4371,8 @@ export class Renderer {
         nodeId: number = 0,
     ) {
         const path = new this.ck.Path();
-        reader.u32(); // skip size
+        const sizeOffset = reader.offset;
+        const size = reader.u32();
 
         if (type === 1) {
             // Rect
@@ -4101,13 +4394,9 @@ export class Renderer {
             const numSubpaths = reader.u32();
 
             // Check cache
-            const cached = this._pathCache.get(nodeId);
-            if (cached && nodeId > 0) {
-                for (let s = 0; s < numSubpaths; s++) {
-                    reader.u32(); // closed
-                    const numPoints = reader.u32();
-                    reader.offset += numPoints * 6 * 4;
-                }
+            const cached = this.getCachedPath(nodeId, reader, sizeOffset);
+            if (cached) {
+                reader.offset = sizeOffset + 4 + size;
                 path.delete();
                 return cached.path.copy();
             }
@@ -4170,7 +4459,8 @@ export class Renderer {
         fillRule: number = 0,
         nodeId: number = 0,
     ) {
-        reader.u32(); // skip size
+        const sizeOffset = reader.offset;
+        const size = reader.u32();
 
         if (type === 1) {
             // Rect
@@ -4193,14 +4483,10 @@ export class Renderer {
             const numSubpaths = reader.u32();
 
             // Check path cache first
-            const cached = this._pathCache.get(nodeId);
-            if (cached && nodeId > 0) {
+            const cached = this.getCachedPath(nodeId, reader, sizeOffset);
+            if (cached) {
                 // Skip past the binary path data (we already have the cached CK path)
-                for (let s = 0; s < numSubpaths; s++) {
-                    reader.u32(); // closed
-                    const numPoints = reader.u32();
-                    reader.offset += numPoints * 6 * 4; // 6 floats per point × 4 bytes
-                }
+                reader.offset = sizeOffset + 4 + size;
                 // Apply fill rule if it changed
                 if (fillRule !== cached.fillRule) {
                     cached.path.setFillType(
@@ -4252,11 +4538,19 @@ export class Renderer {
             }
             canvas.drawPath(path, paint);
 
-            // Cache the path for future frames (copy so it survives reuse)
+            // Cache the path for future frames
             if (nodeId > 0) {
-                this._pathCache.set(nodeId, { path: path.copy(), fillRule });
+                const cachedPath: CachedPath = {
+                    path,
+                    fillRule,
+                    geometry: this.geometryWords(reader, sizeOffset).slice(),
+                    gen: this._geometryGen,
+                    delete: () => path.delete(),
+                };
+                this._pathCache.set(nodeId, cachedPath, this._contentFrame);
+            } else {
+                path.delete();
             }
-            path.delete();
         } else if (type === 4) {
             // Text
             const fontSize = reader.f32();
@@ -4270,13 +4564,26 @@ export class Renderer {
 
             // While a text node is being edited inline, the HTML overlay stands
             // in for it — skip drawing the underlying node so it isn't doubled.
-            if (this._editingTextId === nodeId) return;
+            // An export has no overlay, so there it is drawn.
+            if (this._editingTextId === nodeId && !this._exporting) return;
+
+            // Trigger lazy font loading if the face isn't cached yet
+            if (fontFamily && !isFontLoaded(fontFamily, fontWeight, italic)) {
+                loadGoogleFontData(fontFamily); // fire-and-forget; repaint via callback
+            }
 
             // Text on a path: flow the glyphs along the linked path (the text
             // node's transform is identity, so we draw in world space directly).
             const onPathId = this.scene.getTextPath(nodeId);
-            if (onPathId != null && this.scene.getNode(onPathId)) {
-                this.drawTextOnPath(canvas, nodeId, content, fontSize, fontFamily, onPathId, paint);
+            if (onPathId != null && this.scene.getNodeType(onPathId) !== undefined) {
+                this.drawTextOnPath(canvas, nodeId, onPathId, paint, {
+                    content,
+                    fontSize,
+                    fontFamily,
+                    fontWeight,
+                    italic,
+                    letterSpacing,
+                });
                 return;
             }
 
@@ -4292,28 +4599,21 @@ export class Renderer {
             // when the loaded font lacks the requested variant).
             const { weight: ckWeight, slant: ckSlant } = ckFontStyle(this.ck, fontWeight, italic);
 
-            // Extract current fill color from paint for the paragraph text style
-            const paintColor = paint.getColor();
-
             // Try Paragraph API for rich text rendering
             const fontProvider = this.getFontProvider();
             const fontFamilies = fontFamily ? [fontFamily, 'sans-serif'] : ['sans-serif'];
 
             try {
+                const textStyle = {
+                    color: this.ck.BLACK, // unused: the paint pushed below draws the glyphs
+                    fontSize: fontSize,
+                    fontFamilies: fontFamilies,
+                    heightMultiplier: lineHeight,
+                    fontStyle: { weight: ckWeight, slant: ckSlant },
+                    letterSpacing: letterSpacing,
+                };
                 const paraStyle = new this.ck.ParagraphStyle({
-                    textStyle: {
-                        color: this.ck.Color4f(
-                            paintColor[0],
-                            paintColor[1],
-                            paintColor[2],
-                            paintColor[3],
-                        ),
-                        fontSize: fontSize,
-                        fontFamilies: fontFamilies,
-                        heightMultiplier: lineHeight,
-                        fontStyle: { weight: ckWeight, slant: ckSlant },
-                        letterSpacing: letterSpacing,
-                    },
+                    textStyle,
                     textAlign: ckTextAlign,
                 });
 
@@ -4330,12 +4630,28 @@ export class Renderer {
                     fontProvider,
                 );
 
+                // The paint itself, not just its color: that is where gradients,
+                // patterns, the stroke style and the blend mode are.
+                if (!this._clearPaint) {
+                    this._clearPaint = new this.ck.Paint();
+                    this._clearPaint.setColor(this.ck.TRANSPARENT);
+                }
+                builder.pushPaintStyle(new this.ck.TextStyle(textStyle), paint, this._clearPaint);
                 builder.addText(content);
                 const para = builder.build();
-                // Layout with a generous max width; for left/center/right to matter,
-                // we use approx width based on content length (or a fixed large width).
-                const layoutWidth = content.includes('\n') ? content.length * fontSize * 0.6 : 1e5;
-                para.layout(layoutWidth);
+                // Lay out unconstrained, so lines break only where the text says
+                // to. Centered and right-aligned lines need a box to align in:
+                // the longest line's, placed where getTextLocalBounds and the SVG
+                // export have it — around the origin, or ending at it. The spare
+                // unit keeps rounding from wrapping that line, and is on both
+                // sides of a centered one, left of a right-aligned one.
+                para.layout(1e5);
+                let x = 0;
+                if (textAlign === 1 || textAlign === 2) {
+                    const boxWidth = Math.ceil(para.getLongestLine()) + 1;
+                    para.layout(boxWidth);
+                    x = textAlign === 1 ? -boxWidth / 2 : -boxWidth;
+                }
 
                 // A text node's origin IS its baseline (SVG `y`, and what the
                 // engine's hit-test assumes: local y spans -font_size…0).
@@ -4346,7 +4662,7 @@ export class Renderer {
                 // off its baseline by (ascent - size); on Noto Sans at 64px
                 // that was 4 units, and it put the rendered glyphs out of step
                 // with both the hit-test box and the inline edit overlay.
-                canvas.drawParagraph(para, 0, -para.getAlphabeticBaseline());
+                canvas.drawParagraph(para, x, -para.getAlphabeticBaseline());
 
                 para.delete();
                 builder.delete();
@@ -4361,13 +4677,12 @@ export class Renderer {
                 font.delete();
             }
 
-            // Trigger lazy font loading if font isn't cached yet
-            if (fontFamily && !isFontLoaded(fontFamily)) {
-                loadGoogleFontData(fontFamily); // fire-and-forget; repaint via callback
-            }
             // fontProvider is the shared cached instance — do NOT delete it here.
         }
     }
+
+    /** Transparent background for pushPaintStyle, which insists on one. */
+    private _clearPaint: Paint | null = null;
 
     /** Light outline around the node under the cursor (Figma-style hover). */
     private drawHoverOutline(canvas: Canvas, dpr: number) {
@@ -4461,6 +4776,16 @@ export class Renderer {
                 canvas.save();
                 canvas.concat(transform);
 
+                if (nodeTypeNum === 0) {
+                    const b = this.getPathLocalBounds(id);
+                    canvas.drawRect(
+                        this.ck.LTRBRect(b.minX, b.minY, b.maxX, b.maxY),
+                        op.selOutline,
+                    );
+                    canvas.restore();
+                    continue;
+                }
+
                 const geo = this.scene.getNodeGeometry(id);
                 if (!geo) {
                     canvas.restore();
@@ -4478,20 +4803,6 @@ export class Renderer {
                             -geo.Ellipse.radius_y,
                             geo.Ellipse.radius_x,
                             geo.Ellipse.radius_y,
-                        ),
-                        op.selOutline,
-                    );
-                } else if (geo.Path) {
-                    // Use the resolved (corner-radius-rounded) outline so the
-                    // outline matches the rendered shape and the resize handles.
-                    const resolved = this.scene.getResolvedSubpaths(id);
-                    const pathBounds = this.calculatePathBounds({ subpaths: resolved });
-                    canvas.drawRect(
-                        this.ck.LTRBRect(
-                            pathBounds.minX,
-                            pathBounds.minY,
-                            pathBounds.maxX,
-                            pathBounds.maxY,
                         ),
                         op.selOutline,
                     );
@@ -4578,7 +4889,12 @@ export class Renderer {
         }
 
         // Draw corner radius handles for single selection (Rect only — skip in node-editing mode)
-        if (selection.length === 1 && !live && !isNodeEditing) {
+        if (
+            selection.length === 1 &&
+            !live &&
+            !isNodeEditing &&
+            this.scene.getNodeType(selection[0]) === 1
+        ) {
             const id = selection[0];
             const node = this.scene.getNode(id);
             // Only real rectangles get corner-radius handles. Groups (and other
@@ -4935,6 +5251,19 @@ export class Renderer {
         canvas.restore();
     }
 
+    /** Local bounds of a path's resolved (corner-radius-rounded) outline, so the
+     *  selection outline matches the rendered shape and the resize handles.
+     *  Asked for every frame a path stays selected, and the answer means parsing
+     *  the whole outline from JSON — so it is kept until the geometry changes. */
+    getPathLocalBounds(id: number): { minX: number; minY: number; maxX: number; maxY: number } {
+        let b = this._pathBoundsMemo.get(id);
+        if (!b) {
+            b = this.calculatePathBounds({ subpaths: this.scene.getResolvedSubpaths(id) });
+            this._pathBoundsMemo.set(id, b);
+        }
+        return b;
+    }
+
     /** @see pathBounds — kept as a method so call sites read the same. */
     calculatePathBounds(path: {
         subpaths: Array<{
@@ -5011,24 +5340,20 @@ export class Renderer {
     }
 
     /** A real typeface for `family` (from loaded font bytes), or null to fall
-     *  back to CanvasKit's default face. Cached. */
-    private getTypeface(family: string) {
-        if (this._typefaceCache.has(family)) return this._typefaceCache.get(family) ?? null;
-        let tf: ReturnType<CanvasKit['Typeface']['MakeFreeTypeFaceFromData']> | null = null;
-        const data = getFontData(family);
-        if (data) {
-            try {
-                tf = this.ck.Typeface.MakeFreeTypeFaceFromData(data);
-            } catch {
-                tf = null;
-            }
-        }
-        this._typefaceCache.set(family, tf);
+     *  back to CanvasKit's default face. Cached until the next font load; a
+     *  missing face is not, or it would stay missing once its bytes arrive. */
+    private getTypeface(family: string, weight = 400, italic = false) {
+        const key = JSON.stringify([family, weight >= 600, italic]);
+        const cached = this._typefaceCache.get(key);
+        if (cached) return cached;
+        const data = getFontDataForWeight(family, weight, italic);
+        const tf = data ? this.ck.Typeface.MakeFreeTypeFaceFromData(data) : null;
+        if (tf) this._typefaceCache.set(key, tf);
         return tf;
     }
 
     /**
-     * Render `content` with its baseline flowing along the world outline of the
+     * Render `text` with its baseline flowing along the world outline of the
      * `pathId` node. Glyphs are placed by arc length via ContourMeasure and
      * rotated to the path tangent with per-glyph RSXforms. The text node's own
      * transform (which keeps its bounds over the path for culling) is undone
@@ -5037,11 +5362,16 @@ export class Renderer {
     private drawTextOnPath(
         canvas: Canvas,
         textId: number,
-        content: string,
-        fontSize: number,
-        fontFamily: string,
         pathId: number,
         paint: Paint,
+        text: {
+            content: string;
+            fontSize: number;
+            fontFamily: string;
+            fontWeight: number;
+            italic: boolean;
+            letterSpacing: number;
+        },
     ) {
         const worldPath = nodeToWorldPath(this.ck, this.scene, pathId);
         if (!worldPath) return;
@@ -5062,9 +5392,11 @@ export class Renderer {
         }
         const len = measure.length();
 
-        const font = new this.ck.Font(this.getTypeface(fontFamily), fontSize);
-        const text = content.replace(/\n/g, ' ');
-        const glyphIDs = font.getGlyphIDs(text);
+        const font = new this.ck.Font(
+            this.getTypeface(text.fontFamily, text.fontWeight, text.italic),
+            text.fontSize,
+        );
+        const glyphIDs = font.getGlyphIDs(text.content.replace(/\n/g, ' '));
         const widths = font.getGlyphWidths(glyphIDs);
 
         const glyphs: number[] = [];
@@ -5073,7 +5405,7 @@ export class Renderer {
         for (let i = 0; i < glyphIDs.length; i++) {
             const gw = widths[i];
             const center = d + gw / 2;
-            d += gw;
+            d += gw + text.letterSpacing;
             if (center > len) break; // ran off the end of the path
             const pt = measure.getPosTan(center); // [px, py, tanx, tany] (unit tangent)
             const scos = pt[2];
@@ -5099,6 +5431,34 @@ export class Renderer {
         // one-off one.
         iter.delete();
         worldPath.delete();
+    }
+
+    /** How far, in local units, a node's strokes and line-ending markers can
+     *  land outside its outline. */
+    private strokeSpill(
+        nodeId: number,
+        strokes: {
+            paint: { type: number };
+            width: number;
+            cap: number;
+            join: number;
+            miterLimit: number;
+            alignment: number;
+        }[],
+    ): number {
+        const markers = this.scene.getNodeMarkers(nodeId);
+        const hasMarkers = !!markers && (!!markers.start || !!markers.end);
+        let spill = 0;
+        for (const st of strokes) {
+            if (st.paint.type === 0 || st.width <= 0) continue;
+            const half = st.alignment === 0 ? st.width / 2 : st.width;
+            // A miter join reaches out to its limit, a square cap to its corner.
+            const miter = st.join === 0 ? Math.max(1, st.miterLimit) : 1;
+            spill = Math.max(spill, half * Math.max(miter, Math.SQRT2));
+            // The far corners of an arrowhead (see drawMarker), the largest kind.
+            if (hasMarkers) spill = Math.max(spill, st.width * Math.hypot(3.4, 2.1));
+        }
+        return spill;
     }
 
     /** Draw arrowhead / line-ending markers at an open subpath's ends, in the

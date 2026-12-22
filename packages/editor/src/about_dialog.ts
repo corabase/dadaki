@@ -16,7 +16,8 @@ const MARK =
 export class AboutDialog {
     private overlay: HTMLElement;
 
-    constructor() {
+    /** `signal` aborts when the editor is destroyed. */
+    constructor(signal: AbortSignal) {
         this.overlay = document.createElement('div');
         this.overlay.className = 'modal-overlay';
         this.overlay.style.display = 'none';
@@ -27,9 +28,14 @@ export class AboutDialog {
         this.overlay.addEventListener('click', (e: MouseEvent) => {
             if (e.target === this.overlay) this.close();
         });
-        document.addEventListener('keydown', (e: KeyboardEvent) => {
-            if (e.key === 'Escape' && this.isOpen()) this.close();
-        });
+        document.addEventListener(
+            'keydown',
+            (e: KeyboardEvent) => {
+                if (e.key === 'Escape' && this.isOpen()) this.close();
+            },
+            { signal },
+        );
+        signal.addEventListener('abort', () => this.overlay.remove());
     }
 
     private build(): void {

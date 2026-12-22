@@ -136,9 +136,7 @@ export function applyPathfinder(
     if (ids.length < 2) return null;
 
     // Order by z: front (topmost, drawn last) first.
-    const order = Array.from(scene.getRootNodes());
-    const rank = (id: number) => order.indexOf(id);
-    const sorted = [...ids].sort((a, b) => rank(b) - rank(a));
+    const sorted = scene.sortByPaintOrder(ids).reverse();
     const front = sorted[0];
     const rest = sorted.slice(1);
 
@@ -218,9 +216,7 @@ export function applyCrop(ck: CanvasKit, scene: WasmScene, ids: number[]): numbe
 
     // Order by z: front (topmost, drawn last) first — same rule as the other
     // pathfinders, so "the front one" means the same thing everywhere.
-    const order = Array.from(scene.getRootNodes());
-    const rank = (id: number) => order.indexOf(id);
-    const sorted = [...ids].sort((a, b) => rank(b) - rank(a));
+    const sorted = scene.sortByPaintOrder(ids).reverse();
     const front = sorted[0];
     // Back-to-front, so re-adding them in order preserves their relative z.
     const rest = sorted.slice(1).reverse();
@@ -231,7 +227,7 @@ export function applyCrop(ck: CanvasKit, scene: WasmScene, ids: number[]): numbe
     // Compute every piece BEFORE touching the document. A failure half-way
     // through would otherwise leave half the selection cropped and half not,
     // with no single thing to undo.
-    const pieces: { subpaths: string; styleJson: string }[] = [];
+    const pieces: { from: number; subpaths: string; styleJson: string }[] = [];
     for (const id of rest) {
         const shape = nodeToWorldPath(ck, scene, id);
         if (!shape) continue;
@@ -244,6 +240,7 @@ export function applyCrop(ck: CanvasKit, scene: WasmScene, ids: number[]): numbe
         if (subpaths.length === 0) continue; // wholly outside the cutter
         const style = scene.getNodeStyle(id);
         pieces.push({
+            from: id,
             subpaths: JSON.stringify(subpaths),
             styleJson: JSON.stringify({ ...style, fill_rule: fillRule }),
         });
@@ -254,14 +251,20 @@ export function applyCrop(ck: CanvasKit, scene: WasmScene, ids: number[]): numbe
     const out: number[] = [];
     scene.transaction(() => {
         const eng = scene.engine!;
-        eng.clear_selection();
-        for (const id of ids) eng.remove_node(id); // the originals AND the cutter
         for (const piece of pieces) {
             const newId = eng.add_path(piece.subpaths);
             eng.set_node_style(newId, piece.styleJson);
-            eng.select_node(newId, true);
+            // Each piece stands where the shape it was cut from stood.
+            const parent = scene.getNodeParent(piece.from);
+            const siblings = Array.from(
+                parent < 0 ? scene.getRootNodes() : scene.getNodeChildren(parent),
+            );
+            scene.reorderNodes([newId], parent < 0 ? null : parent, siblings.indexOf(piece.from));
             out.push(newId);
         }
+        for (const id of ids) eng.remove_node(id); // the originals AND the cutter
+        eng.clear_selection();
+        for (const id of out) eng.select_node(id, true);
     });
     logAppEvent('boolean_operation', { op: 'crop', count: ids.length, type: 'pathfinder' });
     return out;

@@ -156,7 +156,7 @@ describe('history: multi-node edits', () => {
     it('distribute of many nodes is one undo step', () => {
         const scene = makeScene();
         const e = scene.engine!;
-        const ids = Array.from({ length: 12 }, (_, i) => e.add_rect(i * 40, 0, 20, 20));
+        const ids = Array.from({ length: 12 }, (_, i) => e.add_rect(i * i * 40, 0, 20, 20));
         const before = undoDepth(scene);
         distributeSelection(scene, ids, 'h');
         expect(undoDepth(scene) - before).toBe(1);

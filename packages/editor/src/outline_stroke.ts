@@ -35,33 +35,69 @@ const KAPPA = 0.5522847498;
  * outline replaces the node's geometry and the style is updated so that
  * fill = old stroke color and stroke = none.
  *
+ * A node with several strokes becomes several shapes, one per stroke, stacked in
+ * the order the strokes were painted: the node itself carries the first and the
+ * rest are new siblings above it.
+ *
  * @param ck     CanvasKit instance.
  * @param scene  The WASM scene wrapper.
  * @param nodeId ID of the path node to outline.
+ * @returns every node holding an outline, back to front (empty if none could be
+ *          made).
  */
-export function outlineStroke(ck: CanvasKit, scene: WasmScene, nodeId: number): void {
+export function outlineStroke(ck: CanvasKit, scene: WasmScene, nodeId: number): number[] {
     const geometry = scene.getNodeGeometry(nodeId);
     const style = scene.getNodeStyle(nodeId);
-    if (!geometry || !style || style.strokes.length === 0 || style.strokes[0].width <= 0) return;
-    const stroke = style.strokes[0];
+    if (!geometry || !style) return [];
 
     // Work in local space — the node keeps its own transform.
     const base = buildBasePath(ck, scene, nodeId, geometry, style);
-    if (!base) return;
+    if (!base) return [];
 
-    const subpaths = strokeToSubpaths(ck, base, stroke);
+    const outlines: { stroke: Stroke; subpaths: Subpath[] }[] = [];
+    for (const stroke of style.strokes) {
+        if (stroke.width <= 0) continue;
+        const subpaths = strokeToSubpaths(ck, base, stroke);
+        if (subpaths && subpaths.length > 0) outlines.push({ stroke, subpaths });
+    }
     base.delete();
-    if (!subpaths || subpaths.length === 0) return;
+    if (outlines.length === 0) return [];
 
-    // Update the node: geometry = outlined path, fill = old stroke, stroke = none
-    scene.updatePathPoints(nodeId, JSON.stringify(subpaths));
+    return scene.transaction(() => {
+        // Copy before converting anything, while the node is still the original.
+        // Each copy lands directly above it, so the last one made is the lowest.
+        const ids = [nodeId];
+        for (let i = 1; i < outlines.length; i++) {
+            ids.splice(1, 0, duplicateInPlace(scene, nodeId));
+        }
+        // Update each: geometry = outlined path, fill = old stroke, stroke = none
+        outlines.forEach(({ stroke, subpaths }, i) => {
+            scene.updatePathPoints(ids[i], JSON.stringify(subpaths));
+            const newStyle = {
+                ...style,
+                fills: stroke.paint ? [stroke.paint] : [],
+                strokes: [],
+            };
+            scene.setNodeStyleNoHistory(ids[i], JSON.stringify(newStyle));
+        });
+        return ids;
+    });
+}
 
-    const newStyle = {
-        ...style,
-        fills: stroke.paint ? [stroke.paint] : [],
-        strokes: [],
-    };
-    scene.setNodeStyleNoHistory(nodeId, JSON.stringify(newStyle));
+/** Copy a node exactly where it is: same spot, same parent, directly above it. */
+export function duplicateInPlace(scene: WasmScene, id: number): number {
+    const copy = scene.duplicateNode(id);
+    // duplicate_node offsets +20,+20 — undo it so the copy sits exactly on top
+    scene.moveNode(copy, -20, -20);
+    // ...and it leaves the clone at the root, where the local transform it kept
+    // means something else entirely if the original sits in a group that has
+    // been scaled or turned.
+    scene.fileCopyBesideOriginal(copy, id);
+    if (scene.getNodeParent(id) < 0) {
+        const roots = Array.from(scene.getRootNodes()).filter((r) => r !== copy);
+        scene.reorderNodes([copy], null, roots.indexOf(id) + 1);
+    }
+    return copy;
 }
 
 // ─── Helpers ─────────────────────────────────────────────────────────────
@@ -120,7 +156,7 @@ function buildBasePath(
 }
 
 /** Outline one stroke of `base`, applying its dash pattern and alignment. */
-function strokeToSubpaths(ck: CanvasKit, base: Path, stroke: Stroke): Subpath[] | null {
+export function strokeToSubpaths(ck: CanvasKit, base: Path, stroke: Stroke): Subpath[] | null {
     // Map stroke cap: 0 = Butt, 1 = Round, 2 = Square
     const capMap = [ck.StrokeCap.Butt, ck.StrokeCap.Round, ck.StrokeCap.Square];
     // Map stroke join: 0 = Miter, 1 = Round, 2 = Bevel

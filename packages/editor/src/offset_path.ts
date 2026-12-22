@@ -13,6 +13,7 @@
  */
 import type { CanvasKit, Path } from 'canvaskit-wasm';
 import { appendSubpathsToPath, pathToSubpaths } from './boolean_ops';
+import { worldScale } from './simplify_path';
 import type { Subpath } from './types';
 import type { WasmScene } from './wasm_scene';
 
@@ -43,7 +44,8 @@ export function computeOffsetSubpaths(
     const band = base.copy();
     if (
         !band.stroke({
-            width: Math.abs(distance) * 2,
+            // `distance` is world units; the outline being stroked is local.
+            width: (Math.abs(distance) * 2) / worldScale(scene, nodeId),
             join: ck.StrokeJoin.Round,
             cap: ck.StrokeCap.Round,
         })

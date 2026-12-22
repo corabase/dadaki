@@ -91,6 +91,11 @@ export class MeshEditController {
         /** Shift-press on an already-selected vertex: if the press ends
          *  without movement it TOGGLES the vertex out of the selection. */
         pendingShiftToggle: boolean;
+        /** The document at drag start, for cancelDrag. */
+        pre: Uint8Array;
+        /** Whether anything has been written, and so an undo step opened — a
+         *  press that never moves must not cost the redo branch. */
+        begun: boolean;
     } | null = null;
 
     constructor(scene: WasmScene) {
@@ -355,7 +360,6 @@ export class MeshEditController {
         if (!mesh) return;
         const wasSelected = this.selectedVertices.has(vi);
         if (!wasSelected) this.selectVertex(vi, additive);
-        this.scene.beginGesture();
         this.drag = {
             kind: 'vertex',
             vi,
@@ -363,13 +367,14 @@ export class MeshEditController {
             origSelection: new Set(this.selectedVertices),
             startLocal: this.worldToLocal(world.x, world.y),
             pendingShiftToggle: additive && wasSelected,
+            pre: this.scene.serializeScene(),
+            begun: false,
         };
     }
 
     beginHandleDrag(vi: number, dir: HandleDir, world: { x: number; y: number }) {
         const mesh = this.mesh();
         if (!mesh) return;
-        this.scene.beginGesture();
         this.drag = {
             kind: 'handle',
             vi,
@@ -378,6 +383,8 @@ export class MeshEditController {
             origSelection: new Set(this.selectedVertices),
             startLocal: this.worldToLocal(world.x, world.y),
             pendingShiftToggle: false,
+            pre: this.scene.serializeScene(),
+            begun: false,
         };
     }
 
@@ -385,6 +392,11 @@ export class MeshEditController {
         if (!this.drag) return;
         const local = this.worldToLocal(world.x, world.y);
         const { kind, vi, dir, orig, origSelection, startLocal } = this.drag;
+        if (!this.drag.begun) {
+            if (local.x === startLocal.x && local.y === startLocal.y) return;
+            this.drag.begun = true;
+            this.scene.beginGesture();
+        }
 
         if (kind === 'vertex') {
             let dx = local.x - startLocal.x;
@@ -464,9 +476,14 @@ export class MeshEditController {
     /** Abort an in-flight drag and restore the pre-drag state. */
     cancelDrag() {
         if (!this.drag) return;
+        const { pre, begun } = this.drag;
         this.drag = null;
+        if (!begun) return;
         this.scene.endGesture();
-        this.scene.undo();
+        // Put the document back rather than undo: undo would leave the abandoned
+        // drag waiting on the redo stack.
+        this.scene.engine!.deserialize_scene(pre);
+        this.scene.invalidateCache();
     }
 
     // ─── Discrete edits (one undo step each) ─────────────────────────────

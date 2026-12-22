@@ -19,6 +19,10 @@ import {
     reportRepairs,
 } from './load_status';
 
+/** Imports SVG text into the engine being loaded. Awaited: the import decodes
+ *  images and patterns first, and rejects when the text is not an SVG. */
+export type SVGParser = (svgText: string) => void | Promise<void>;
+
 /** Outcome of a save. `handle` is null when the download fallback was used. */
 export interface SaveResult {
     handle: FileSystemFileHandle | null;
@@ -212,6 +216,9 @@ export class FileIO {
     static async prepareBytes(engine: Engine, suggestedName?: string): Promise<Uint8Array> {
         stampDocumentIdentity(engine, suggestedName);
         await embedRequiredFonts(engine);
+        // Pictures nothing uses any more stay registered for undo's sake; the
+        // file has no undo, so it shouldn't carry their bytes.
+        engine.prune_unused_images();
         return new Uint8Array(engine.serialize_proto());
     }
 
@@ -252,10 +259,7 @@ export class FileIO {
      * Show an open dialog for .dadaki / .svg. Loads the picked file into `engine`
      * and returns its handle + name, or null on abort / load failure.
      */
-    static async openFile(
-        engine: Engine,
-        fallbackParser?: (svgText: string) => void,
-    ): Promise<OpenResult | null> {
+    static async openFile(engine: Engine, fallbackParser?: SVGParser): Promise<OpenResult | null> {
         if ('showOpenFilePicker' in window) {
             try {
                 const [handle] = await (window as any).showOpenFilePicker({
@@ -335,7 +339,7 @@ export class FileIO {
     static async loadFile(
         engine: Engine,
         file: File,
-        fallbackParser?: (svgText: string) => void,
+        fallbackParser?: SVGParser,
     ): Promise<boolean> {
         const result = await FileIO.loadFileDetailed(engine, file, fallbackParser);
         return result.ok;
@@ -350,7 +354,7 @@ export class FileIO {
     static async loadFileDetailed(
         engine: Engine,
         file: File,
-        fallbackParser?: (svgText: string) => void,
+        fallbackParser?: SVGParser,
     ): Promise<LoadResult> {
         const result = await FileIO.loadFileQuiet(engine, file, fallbackParser);
         FileIO.announce(result, file.name);
@@ -361,7 +365,7 @@ export class FileIO {
     static async loadFileQuiet(
         engine: Engine,
         file: File,
-        fallbackParser?: (svgText: string) => void,
+        fallbackParser?: SVGParser,
     ): Promise<LoadResult> {
         let result: LoadResult;
         if (isNativeDoc(file.name)) {
@@ -370,7 +374,7 @@ export class FileIO {
         } else {
             // SVG: check for embedded protobuf payload
             const text = await file.text();
-            result = FileIO.loadSVGTextDetailed(engine, text, fallbackParser);
+            result = await FileIO.loadSVGTextDetailed(engine, text, fallbackParser);
         }
         if (result.ok) await adoptEmbeddedFonts(engine);
         return result;
@@ -389,19 +393,19 @@ export class FileIO {
      * Parse SVG text and load it. Checks for an embedded dadaki:data payload first.
      * If no payload is found and a fallback parser callback is provided, it is called with the raw SVG text.
      */
-    static loadSVGText(
+    static async loadSVGText(
         engine: Engine,
         text: string,
-        fallbackParser?: (svgText: string) => void,
-    ): boolean {
-        return FileIO.loadSVGTextDetailed(engine, text, fallbackParser).ok;
+        fallbackParser?: SVGParser,
+    ): Promise<boolean> {
+        return (await FileIO.loadSVGTextDetailed(engine, text, fallbackParser)).ok;
     }
 
-    static loadSVGTextDetailed(
+    static async loadSVGTextDetailed(
         engine: Engine,
         text: string,
-        fallbackParser?: (svgText: string) => void,
-    ): LoadResult {
+        fallbackParser?: SVGParser,
+    ): Promise<LoadResult> {
         // Check for an embedded protobuf payload.
         const match = text.match(/<dadaki:data[^>]*>([\s\S]*?)<\/dadaki:data>/);
         if (match) {
@@ -418,7 +422,17 @@ export class FileIO {
 
         // Fallback to standard SVG parsing via UI parser
         if (fallbackParser) {
-            fallbackParser(text);
+            try {
+                await fallbackParser(text);
+            } catch (e) {
+                return {
+                    ok: false,
+                    error: 'invalid_svg',
+                    detail: (e as Error)?.message ?? String(e),
+                    requiredVersion: 0,
+                    supportedVersion: 0,
+                };
+            }
             return { ok: true, repaired: false, summary: '', repairs: EMPTY_REPAIRS };
         }
 
@@ -487,7 +501,7 @@ export class FileIO {
 
     private static openViaInput(
         engine: Engine,
-        fallbackParser?: (svgText: string) => void,
+        fallbackParser?: SVGParser,
     ): Promise<OpenResult | null> {
         return new Promise((resolve) => {
             const input = document.createElement('input');

@@ -46,8 +46,16 @@ export class Document {
 
     /** Saved camera, restored on tab switch. */
     viewport: DocumentViewport | null = null;
-    /** Serialized bytes for a restored-but-not-yet-instantiated tab. */
+    /** Serialized bytes for a restored-but-not-yet-instantiated tab. Kept after
+     *  activation only when they could not be read (see `scratchId`). */
     pendingBytes: Uint8Array | null = null;
+    /**
+     * Set when this document's stored bytes could not be opened — damaged, or
+     * written by a newer build. The tab then shows a blank canvas that is NOT
+     * the document, so whatever is drawn there autosaves under this id instead,
+     * and the bytes under `id` stay as they were for a build that can read them.
+     */
+    scratchId: string | null = null;
 
     constructor(name = 'Untitled', id?: string) {
         this.id = id ?? `doc-${Date.now().toString(36)}-${(__docSeq++).toString(36)}`;
@@ -63,8 +71,13 @@ export class Document {
         this.changeCounter++;
     }
 
-    /** Called after a successful save or a fresh load — clears dirty. */
-    markSaved(): void {
-        this.savedCounter = this.changeCounter;
+    /**
+     * Called after a successful save or a fresh load — clears dirty.
+     *
+     * A save is asynchronous, so it passes the counter it read when it started:
+     * anything edited while the file was being written is still unsaved.
+     */
+    markSaved(at = this.changeCounter): void {
+        this.savedCounter = at;
     }
 }

@@ -8,8 +8,14 @@
  * the replacement: one token per tab, kept across that tab's reloads, never
  * shared with a duplicated tab, and an inherited token adopted exactly once.
  */
-import { afterEach, describe, expect, it } from 'vitest';
-import { clearTabRelayToken, tabRelayToken } from './agent_bridge';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import {
+    clearTabRelayToken,
+    connectAgentBridge,
+    readBridgeCredentials,
+    saveBridgeCredentials,
+    tabRelayToken,
+} from './agent_bridge';
 
 const HEX48 = /^[0-9a-f]{48}$/;
 
@@ -84,5 +90,44 @@ describe('tabRelayToken', () => {
         } finally {
             asker.close();
         }
+    });
+});
+
+describe('connectAgentBridge', () => {
+    const token = 'ab'.repeat(24);
+    afterEach(() => {
+        vi.unstubAllGlobals();
+        localStorage.clear();
+    });
+
+    it.each([
+        ['keeps credentials when another editor is attached', 4409, true],
+        ['discards credentials the server rejects', 4401, false],
+    ])('%s', (_what, code, kept) => {
+        const sockets: any[] = [];
+        vi.stubGlobal(
+            'WebSocket',
+            class {
+                constructor() {
+                    sockets.push(this);
+                }
+            },
+        );
+        const creds = { kind: 'local', port: 7331, token } as const;
+        saveBridgeCredentials(creds);
+        connectAgentBridge({} as never, creds);
+        sockets[0].onclose({ code });
+        expect(readBridgeCredentials() !== null).toBe(kept);
+    });
+
+    it('does not run a call that arrives after disconnecting', async () => {
+        let answer: (res: unknown) => void = () => {};
+        vi.stubGlobal('fetch', () => new Promise((resolve) => (answer = resolve)));
+        const clear = vi.fn();
+        const bridge = connectAgentBridge({ clear } as never, { kind: 'relay', token });
+        bridge.disconnect();
+        answer({ ok: true, json: async () => ({ call: { id: '1', method: 'clear', args: [] } }) });
+        await new Promise((r) => setTimeout(r, 10));
+        expect(clear).not.toHaveBeenCalled();
     });
 });

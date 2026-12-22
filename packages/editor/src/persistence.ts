@@ -12,6 +12,7 @@
  */
 import type { Engine } from '../engine/pkg/engine';
 import { stampDocumentIdentity } from './file_io';
+import { reportLoadFailure } from './load_status';
 
 export interface StoredDoc {
     id: string;
@@ -19,6 +20,9 @@ export interface StoredDoc {
     bytes: Uint8Array;
     handle: FileSystemFileHandle | null;
     updatedAt: number;
+    /** True when it held changes not yet saved to a file. Absent in documents
+     *  stored before this was recorded, which restore as saved. */
+    unsaved?: boolean;
 }
 
 export interface SessionManifest {
@@ -54,7 +58,10 @@ export function shouldSnapshot(
  * Given a doc's backups (any order) and a cap, return the ids of the oldest
  * entries to delete so that at most `cap` (newest) remain.
  */
-export function backupIdsToPrune(entries: BackupEntry[], cap = BACKUP_CAP): string[] {
+export function backupIdsToPrune(
+    entries: Array<Pick<BackupEntry, 'id' | 'createdAt'>>,
+    cap = BACKUP_CAP,
+): string[] {
     if (entries.length <= cap) return [];
     // Newest first; tiebreak on id so same-millisecond entries prune deterministically.
     const byNewest = [...entries].sort(
@@ -137,9 +144,35 @@ export class PersistenceManager {
         await PersistenceManager.tx(db, BACKUPS, 'readwrite', (store) =>
             store.put(entry, entry.id),
         );
-        const existing = await PersistenceManager.listBackupsForDoc(entry.docId);
+        const existing = await PersistenceManager.backupKeysForDoc(entry.docId);
         const toPrune = backupIdsToPrune(existing, cap);
         for (const id of toPrune) await PersistenceManager.deleteBackup(id);
+    }
+
+    /**
+     * One document's snapshots, read from their keys alone. This runs on every
+     * snapshot, and the values are whole documents — reading them back meant
+     * loading every version of everything ever opened to decide what to drop.
+     */
+    private static async backupKeysForDoc(
+        docId: string,
+    ): Promise<Array<Pick<BackupEntry, 'id' | 'createdAt'>>> {
+        const db = await PersistenceManager.openDB();
+        const prefix = `${docId}:`;
+        return new Promise((resolve) => {
+            const req = db
+                .transaction(BACKUPS, 'readonly')
+                .objectStore(BACKUPS)
+                .getAllKeys(IDBKeyRange.bound(prefix, `${prefix}\uffff`));
+            req.onsuccess = () =>
+                resolve(
+                    (req.result as string[]).map((id) => ({
+                        id,
+                        createdAt: Number(id.slice(prefix.length).split(':')[0]),
+                    })),
+                );
+            req.onerror = () => resolve([]);
+        });
     }
 
     /** All backups across all documents, newest first. */
@@ -154,11 +187,6 @@ export class PersistenceManager {
             };
             req.onerror = () => resolve([]);
         });
-    }
-
-    static async listBackupsForDoc(docId: string): Promise<BackupEntry[]> {
-        const all = await PersistenceManager.listBackups();
-        return all.filter((b) => b.docId === docId);
     }
 
     static async loadBackup(id: string): Promise<BackupEntry | null> {
@@ -185,13 +213,38 @@ export class PersistenceManager {
     ): Promise<void> {
         return new Promise((resolve, reject) => {
             const tx = db.transaction(storeName, mode);
-            const req = op(tx.objectStore(storeName));
-            req.onsuccess = () => resolve();
-            req.onerror = () => reject(req.error);
+            op(tx.objectStore(storeName));
+            // The request succeeding only means the write was accepted. Running
+            // out of space surfaces when the transaction commits.
+            tx.oncomplete = () => resolve();
+            tx.onabort = () => reject(tx.error);
+            tx.onerror = () => reject(tx.error);
         });
     }
 
+    /** The one open connection. Dropped if it closes, so the next call reopens. */
+    private static connection: Promise<IDBDatabase> | null = null;
+
     private static openDB(): Promise<IDBDatabase> {
+        if (PersistenceManager.connection) return PersistenceManager.connection;
+        const opening = PersistenceManager.connect();
+        const forget = () => {
+            if (PersistenceManager.connection === opening) PersistenceManager.connection = null;
+        };
+        PersistenceManager.connection = opening;
+        opening.then((db) => {
+            db.onclose = forget;
+            // Another tab is running a build with a newer schema: holding on
+            // would block its upgrade.
+            db.onversionchange = () => {
+                forget();
+                db.close();
+            };
+        }, forget);
+        return opening;
+    }
+
+    private static connect(): Promise<IDBDatabase> {
         return new Promise((resolve, reject) => {
             const request = indexedDB.open(DB_NAME, VERSION);
             request.onupgradeneeded = () => {
@@ -220,18 +273,39 @@ export class PersistenceManager {
 export class AutosaveManager {
     private timeout: ReturnType<typeof setTimeout> | null = null;
     private interval = 2000; // 2 seconds
+    /** Longest an edit may wait. The debounce alone never fires for someone who
+     *  never pauses, which is exactly who has the most to lose. */
+    private maxWait = 10_000;
+    /** When the oldest edit not yet saved was made. */
+    private pendingSince: number | null = null;
+    /** Told the user storage is failing; cleared by the next save that works. */
+    private static reportedFailure = false;
     /** Timestamp of the last version snapshot written to `backups`. */
     private lastBackupAt = 0;
 
     constructor(
         private engine: Engine,
         private docId: string,
-        private getMeta: () => { name: string; handle: FileSystemFileHandle | null },
+        private getMeta: () => {
+            name: string;
+            handle: FileSystemFileHandle | null;
+            unsaved?: boolean;
+        },
     ) {}
 
     trigger(): void {
         if (this.timeout) clearTimeout(this.timeout);
-        this.timeout = setTimeout(() => this.save(), this.interval);
+        const now = Date.now();
+        this.pendingSince ??= now;
+        const left = Math.max(0, this.pendingSince + this.maxWait - now);
+        this.timeout = setTimeout(() => this.save(), Math.min(this.interval, left));
+    }
+
+    /** Drop a pending save: the document is being deleted. */
+    cancel(): void {
+        if (this.timeout) clearTimeout(this.timeout);
+        this.timeout = null;
+        this.pendingSince = null;
     }
 
     /** Fire a pending save immediately (no-op if nothing is pending). */
@@ -250,6 +324,7 @@ export class AutosaveManager {
 
     private save(): void {
         this.timeout = null;
+        this.pendingSince = null;
         const meta = this.getMeta();
         // Assign the document's uuid and creation time on the first autosave if
         // it doesn't have them yet, so identity is established before the
@@ -263,7 +338,13 @@ export class AutosaveManager {
             bytes: new Uint8Array(bytes),
             handle: meta.handle,
             updatedAt: Date.now(),
-        }).catch(console.error);
+            unsaved: meta.unsaved ?? false,
+        }).then(
+            () => {
+                AutosaveManager.reportedFailure = false;
+            },
+            (e) => AutosaveManager.reportFailure(e),
+        );
 
         // Additionally keep a throttled version-history snapshot.
         if (shouldSnapshot(this.lastBackupAt, Date.now())) {
@@ -274,17 +355,38 @@ export class AutosaveManager {
     private writeBackup(bytes: Uint8Array | number[]): void {
         const now = Date.now();
         this.lastBackupAt = now;
+        AutosaveManager.backup(this.docId, this.getMeta().name, bytes, now);
+    }
+
+    /** Store `bytes` as a version of a document, whether or not it is live. */
+    static backup(
+        docId: string,
+        name: string,
+        bytes: Uint8Array | number[],
+        now = Date.now(),
+    ): void {
         // A monotonic suffix keeps ids unique even for snapshots taken within
         // the same millisecond (e.g. rapid Save presses).
-        const id = `${this.docId}:${now}:${AutosaveManager.backupSeq++}`;
+        const id = `${docId}:${now}:${AutosaveManager.backupSeq++}`;
         PersistenceManager.saveBackup({
             id,
-            docId: this.docId,
-            name: this.getMeta().name,
+            docId,
+            name,
             bytes: new Uint8Array(bytes),
             createdAt: now,
         }).catch(console.error);
     }
 
     private static backupSeq = 0;
+
+    /** Say once that work is no longer being kept, not on every failed attempt. */
+    private static reportFailure(e: unknown): void {
+        console.error('[persistence] autosave failed:', e);
+        if (AutosaveManager.reportedFailure) return;
+        AutosaveManager.reportedFailure = true;
+        reportLoadFailure(
+            'Dadaki could not autosave your work — the browser may be out of storage space.\n\n' +
+                'Save your document to a file to keep it, and free up space if you can.',
+        );
+    }
 }

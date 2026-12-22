@@ -94,6 +94,11 @@ export class GradientEditController {
         hit: GradientHit;
         orig: Gradient;
         startLocal: { x: number; y: number };
+        /** The document at drag start, for cancelDrag. */
+        pre: Uint8Array;
+        /** Whether anything has been written, and so an undo step opened — a
+         *  press that never moves must not cost the redo branch. */
+        begun: boolean;
     } | null = null;
 
     constructor(scene: WasmScene) {
@@ -319,11 +324,12 @@ export class GradientEditController {
             this.stopIndex = hit.stopIndex;
             this.stopFocused = true;
         }
-        this.scene.beginGesture();
         this.drag = {
             hit,
             orig: cloneGradient(grad),
             startLocal: this.worldToLocal(world.x, world.y),
+            pre: this.scene.serializeScene(),
+            begun: false,
         };
     }
 
@@ -332,6 +338,7 @@ export class GradientEditController {
     beginInsertDrag(t: number, world: { x: number; y: number }) {
         const grad = this.gradient();
         if (!grad) return;
+        const pre = this.scene.serializeScene();
         this.scene.beginGesture();
         const orig = cloneGradient(grad);
         const newIndex = orig.stops.length;
@@ -345,6 +352,8 @@ export class GradientEditController {
             hit: { type: 'stop', stopIndex: newIndex },
             orig,
             startLocal: this.worldToLocal(world.x, world.y),
+            pre,
+            begun: true,
         };
     }
 
@@ -354,6 +363,11 @@ export class GradientEditController {
         if (!this.drag || (this.nodeId === null && !this.faceAnchor)) return;
         const { hit, orig, startLocal } = this.drag;
         const local = this.worldToLocal(world.x, world.y);
+        if (!this.drag.begun) {
+            if (local.x === startLocal.x && local.y === startLocal.y) return;
+            this.drag.begun = true;
+            this.scene.beginGesture();
+        }
 
         if (hit.type === 'start') {
             if (orig.gradient_type === 'Radial') {
@@ -410,9 +424,19 @@ export class GradientEditController {
     /** Abort an in-flight drag and restore the pre-drag state. */
     cancelDrag() {
         if (!this.drag) return;
+        const { pre, begun } = this.drag;
         this.drag = null;
+        if (!begun) return;
         this.scene.endGesture();
-        this.scene.undo();
+        // Put the document back rather than undo: undo would leave the abandoned
+        // drag waiting on the redo stack.
+        this.scene.engine!.deserialize_scene(pre);
+        this.scene.invalidateCache();
+        // A stop the drag inserted went with it.
+        if (this.stopIndex >= (this.gradient()?.stops.length ?? 0)) {
+            this.stopIndex = 0;
+            this.stopFocused = false;
+        }
     }
 
     /** Snap `world` to 45° increments around `anchor` (world space), keeping distance. */

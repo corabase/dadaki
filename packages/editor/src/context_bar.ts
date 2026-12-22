@@ -435,8 +435,8 @@ export class ContextBar {
                 this.createColorSwatch(
                     'fill',
                     this.ui.rgbToHex(this.ui.getActiveFillColor()),
-                    (color) => {
-                        this.ui.updateActiveFillColor(color);
+                    (color, live) => {
+                        this.ui.updateActiveFillColor(color, live);
                     },
                 ),
             );
@@ -446,8 +446,8 @@ export class ContextBar {
                 this.createColorSwatch(
                     'stroke',
                     this.ui.rgbToHex(this.ui.getActiveStrokeColor()),
-                    (color) => {
-                        this.ui.updateActiveStrokeColor(color);
+                    (color, live) => {
+                        this.ui.updateActiveStrokeColor(color, live);
                     },
                 ),
             );
@@ -1443,7 +1443,7 @@ export class ContextBar {
     private buildMultiMoreMenu(info: ContextInfo, allBoolCompatible: boolean): HTMLElement | null {
         type Item = { label: string; icon: string; onSelect: () => void };
         const items: Item[] = [];
-        const ids = [...info.selectedIds];
+        const ids = Array.from(this.scene.dedupSelection(info.selectedIds));
 
         if (allBoolCompatible && info.selectedIds.length === 2) {
             const [idA, idB] = info.selectedIds;
@@ -1807,7 +1807,7 @@ export class ContextBar {
     private createColorSwatch(
         label: string,
         currentValue: string,
-        onChange: (color: string) => void,
+        onChange: (color: string, live: boolean) => void,
         /** Shown under the swatch; defaults to `label`. Gradient stops want
          *  "From"/"To" while still styling as the fill/stroke swatch. */
         displayLabel?: string,
@@ -1822,7 +1822,8 @@ export class ContextBar {
             alpha: false,
             title: `Default ${label}`,
             className: 'cb-swatch',
-            onInput: (c) => onChange(colorToHex(c, false)),
+            onInput: (c) => onChange(colorToHex(c, false), true),
+            onChange: (c) => onChange(colorToHex(c, false), false),
         });
 
         wrapper.appendChild(swatch);

@@ -816,3 +816,73 @@ describe('agent API — inside a transformed group', () => {
         expect([b[2] - b[0], b[3] - b[1]]).toEqual([120, 60]);
     });
 });
+
+describe('verbs aimed at groups and turned shapes', () => {
+    const red = { r: 1, g: 0, b: 0, a: 1 };
+    const styles = (scene: WasmScene, ids: number[]) => ids.map((id) => scene.getNodeStyle(id)!);
+
+    it('paints the shapes inside a group, which paints nothing itself', () => {
+        const { agent, scene } = makeAgent();
+        const ids = [agent.createRect(0, 0, 10, 10), agent.createRect(20, 0, 10, 10)];
+        const group = agent.group(ids);
+        agent.setFill(group, '#ff0000');
+        agent.setStroke(group, '#ff0000', 3);
+        for (const s of styles(scene, ids)) {
+            expect(s.fills).toEqual([red]);
+            expect(s.strokes[0]).toMatchObject({ paint: red, width: 3 });
+        }
+        agent.setGradient(group, {
+            stops: [
+                { offset: 0, color: '#ff0000' },
+                { offset: 1, color: '#0000ff' },
+            ],
+        } as never);
+        for (const s of styles(scene, ids)) expect(s.fills[0]).toHaveProperty('stops');
+    });
+
+    it('paints a boolean group itself, whose operands are never drawn', () => {
+        const { agent, scene } = makeAgent();
+        const id = agent.createRect(0, 0, 10, 10, { fill: '#00ff00' });
+        const group = agent.group([id, agent.createRect(5, 0, 10, 10)]);
+        scene.engine!.set_boolean_op(group, 0);
+        agent.setFill(group, '#ff0000');
+        expect(scene.getNodeStyle(group)!.fills).toEqual([red]);
+        expect(scene.getNodeStyle(id)!.fills).not.toEqual([red]);
+    });
+
+    it('moves a shape listed with its group once', () => {
+        const { agent, scene } = makeAgent();
+        const id = agent.createRect(0, 0, 10, 10);
+        const group = agent.group([id, agent.createRect(20, 0, 10, 10)]);
+        agent.move([group, id], 5, 0);
+        expect(scene.getNodeBounds(id)[0]).toBeCloseTo(5);
+    });
+
+    it('rounds every corner of a path', () => {
+        const { agent, scene } = makeAgent();
+        const id = agent.createPathData('M0 0H50V50H0Z');
+        agent.setCornerRadius(id, 6);
+        const points = scene.getNodeGeometry(id)!.Path!.subpaths[0].points;
+        expect(points.map((p) => p.corner_radius)).toEqual(points.map(() => 6));
+        scene.undo();
+        const back = scene.getNodeGeometry(id)!.Path!.subpaths[0].points;
+        expect(back.every((p) => !p.corner_radius)).toBe(true);
+    });
+
+    it.each([0, 30, 90, 200, 270])('resizes a shape turned %d° to the box asked for', (deg) => {
+        const { agent, scene } = makeAgent();
+        const id = agent.createRect(0, 0, 200, 50);
+        agent.rotate(id, deg);
+        const size = () => {
+            const b = scene.getNodeBounds(id);
+            return [b[2] - b[0], b[3] - b[1]];
+        };
+        const [w, h] = size();
+        agent.resize(id, w, h);
+        expect(size()[0]).toBeCloseTo(w, 1);
+        expect(size()[1]).toBeCloseTo(h, 1);
+        agent.resize(id, w * 2, h * 2);
+        expect(size()[0]).toBeCloseTo(w * 2, 1);
+        expect(size()[1]).toBeCloseTo(h * 2, 1);
+    });
+});

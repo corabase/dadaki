@@ -26,7 +26,9 @@ export type LoadErrorCode =
     | 'checksum'
     | 'implausible_size'
     | 'decompress_failed'
-    | 'unparseable';
+    | 'unparseable'
+    /** Not the engine's: an .svg the importer could not read. */
+    | 'invalid_svg';
 
 /** Counts of what `validate::repair` had to change. */
 export interface RepairCounts {
@@ -118,6 +120,8 @@ export function loadErrorMessage(
                 `(${result.detail})\n\n` +
                 `Try File ▸ Version History for a recent snapshot.`
             );
+        case 'invalid_svg':
+            return `${subject} could not be imported.\n\n(${result.detail})`;
         // 'unparseable', plus any code a future engine adds that this build
         // doesn't have wording for yet.
         default:

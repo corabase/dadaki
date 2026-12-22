@@ -205,11 +205,13 @@ export function pathPointCount(scene: WasmScene, nodeId: number): number {
     return subs ? subs.reduce((n, s) => n + s.points.length, 0) : 0;
 }
 
-/**
- * Simplify the given path node in place. `tolerance` is the max deviation in
- * world units (larger = fewer points). Returns the new total point count, or
- * null if the node isn't a path.
- */
+/** How much bigger one local unit of `nodeId` is on the canvas (the mean of its
+ *  two axes when it is stretched unevenly). */
+export function worldScale(scene: WasmScene, nodeId: number): number {
+    const t = scene.getTransform(nodeId); // row-major world matrix
+    return Math.sqrt(Math.abs(t[0] * t[4] - t[1] * t[3])) || 1;
+}
+
 /** Compute the simplified geometry (node LOCAL space) without mutating the scene.
  *  Pure — also backs the live preview. Null if there's nothing to simplify. */
 export function computeSimplifiedSubpaths(
@@ -224,7 +226,8 @@ export function computeSimplifiedSubpaths(
     // off every rounded vertex on the way through.
     const resolved = scene.getResolvedSubpaths(nodeId);
     const subpaths = resolved.length === raw.length ? resolved : raw;
-    const eps = Math.max(0.01, tolerance);
+    // The points are local; the tolerance is what the eye allows on the canvas.
+    const eps = Math.max(0.01, tolerance) / worldScale(scene, nodeId);
     return subpaths.map((sp) => {
         if (sp.points.length < 3) return sp; // nothing worth simplifying
         const dense = flatten(sp);
@@ -242,6 +245,11 @@ export function computeSimplifiedSubpaths(
     });
 }
 
+/**
+ * Simplify the given path node in place. `tolerance` is the max deviation in
+ * world units (larger = fewer points). Returns the new total point count, or
+ * null if the node isn't a path.
+ */
 export function simplifyPath(scene: WasmScene, nodeId: number, tolerance: number): number | null {
     const simplified = computeSimplifiedSubpaths(scene, nodeId, tolerance);
     if (!simplified) return null;

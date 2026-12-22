@@ -1313,6 +1313,13 @@ fn proto_to_node(pn: &ProtoNode) -> Node {
 impl ProtoDocument {
     /// Convert the current scene to a ProtoDocument.
     pub fn from_scene(scene: &Scene, next_id: u32) -> Self {
+        Self::from_scene_with(scene, next_id, true)
+    }
+
+    /// `from_scene`, optionally without the image and font bytes. They are never
+    /// cloned in that case, only named.
+    pub fn from_scene_with(scene: &Scene, next_id: u32, with_blobs: bool) -> Self {
+        let blob = |bytes: &Vec<u8>| if with_blobs { bytes.clone() } else { Vec::new() };
         // Deterministic node ordering (HashMap iteration order is not stable).
         // Undo relies on serialize→deserialize→serialize being a byte-exact
         // fixed point (see gesture_history.test.ts), which requires this.
@@ -1360,7 +1367,7 @@ impl ProtoDocument {
         let mut images: Vec<ProtoImageData> = scene.images.iter()
             .map(|(&id, data)| ProtoImageData {
                 id,
-                bytes: data.bytes.clone(),
+                bytes: blob(&data.bytes),
                 mime: data.mime.clone(),
             })
             .collect();
@@ -1429,7 +1436,7 @@ impl ProtoDocument {
                     family: f.family.clone(),
                     weight: f.weight as u32,
                     italic: f.italic,
-                    bytes: f.bytes.clone(),
+                    bytes: blob(&f.bytes),
                     source: f.source.clone(),
                 }).collect();
                 // Deterministic order for byte-exact snapshots.
@@ -1656,6 +1663,16 @@ pub fn deserialize_from_proto(data: &[u8]) -> Result<(Scene, u32, RepairReport),
 pub fn serialize_snapshot(scene: &Scene, next_id: u32) -> Vec<u8> {
     let snap = ProtoSnapshot {
         document: Some(ProtoDocument::from_scene(scene, next_id)),
+        selection: scene.selection.clone(),
+    };
+    snap.encode_to_vec()
+}
+
+/// `serialize_snapshot` with image and font bytes left empty. See
+/// `Engine::serialize_history`.
+pub fn serialize_history_snapshot(scene: &Scene, next_id: u32) -> Vec<u8> {
+    let snap = ProtoSnapshot {
+        document: Some(ProtoDocument::from_scene_with(scene, next_id, false)),
         selection: scene.selection.clone(),
     };
     snap.encode_to_vec()

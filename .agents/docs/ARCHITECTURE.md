@@ -123,6 +123,13 @@ User Action (mouse/keyboard)
         └─→ autosave.trigger()  (debounced 2s → IndexedDB)
 ```
 
+Rules the engine relies on:
+
+- **Undo snapshots carry no image or font bytes** (`serialize_history`); the engine keeps those aside and puts them back on undo. Such a snapshot is only good for the engine that made it. Files and backups use `serialize_proto`.
+- **A snapshot identical to the one before it is dropped**, so saving history ahead of an edit that turns out to do nothing costs no undo step. It still clears redo, so check first when you cheaply can.
+- **Editing many nodes in one gesture frame goes inside `scene.batchTransforms`**. Outside it, each edit re-measures every group above the node.
+- **Draw by `getPaintedNodes` / `getPaintBounds`, select by `getVisibleNodes` / `getNodeBounds`.** The first pair includes strokes, shadows and wide glyphs; the second is geometry only.
+
 ### Input → Tool → Mutation Example
 
 ```

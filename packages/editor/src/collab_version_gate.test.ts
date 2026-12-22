@@ -55,7 +55,14 @@ function makeManager() {
             syncWithSelection: vi.fn(),
             parseSVG: vi.fn(),
         } as any,
-        { exitEditMode: vi.fn(), commitActiveTextEdit: vi.fn(), currentPathPoints: [] } as any,
+        {
+            exitEditMode: vi.fn(),
+            commitActiveTextEdit: vi.fn(),
+            cancelGesture: vi.fn(),
+            gestureInFlight: () => false,
+            adoptReplacedDocument() {},
+            currentPathPoints: [],
+        } as any,
         {
             zoom: 1,
             pan: { x: 0, y: 0 },

@@ -293,8 +293,13 @@ export async function createEditor(
     const presence = new PresenceController(canvas, renderer);
     ui.onSelectionChange = (ids) => presence.reportLocalSelection(ids);
 
+    // Chrome that listens on the page itself lets go when the editor is destroyed,
+    // or a host that mounts it again would answer every shortcut twice.
+    const teardown = new AbortController();
+    const { signal } = teardown;
+
     // Tool rail — grouped tools with flyouts
-    ui.toolbar = new Toolbar(el<HTMLElement>('toolbar'), ui);
+    ui.toolbar = new Toolbar(el<HTMLElement>('toolbar'), ui, signal);
 
     // Context bar — floating action bar over the canvas
     const canvasContainer = el<HTMLElement>('canvas-container');
@@ -302,7 +307,7 @@ export async function createEditor(
     ui.contextBar = contextBar;
 
     // Rulers + guides + snap-to-grid.
-    const guides = new GuidesController(canvasContainer, wasmScene, renderer, input);
+    const guides = new GuidesController(canvasContainer, wasmScene, renderer, input, signal);
     input.guides = guides;
     renderer.guidesController = guides;
 
@@ -367,48 +372,60 @@ export async function createEditor(
             else ui.exportSVG(bounds, background);
         },
         () => wasmScene.getArtboards().map((a) => ({ id: a.id, name: a.name })),
+        signal,
     );
     input.openExportDialog = () => exportDialog.open();
     el<HTMLButtonElement>('export-btn').addEventListener('click', () => exportDialog.open());
 
     // Version history (backups) dialog.
-    const backupDialog = new BackupDialog({
-        list: () => PersistenceManager.listBackups(),
-        restore: (entry) => documentManager.openBackup(entry),
-        remove: (id) => PersistenceManager.deleteBackup(id),
-    });
+    const backupDialog = new BackupDialog(
+        {
+            list: () => PersistenceManager.listBackups(),
+            restore: (entry) => documentManager.openBackup(entry),
+            remove: (id) => PersistenceManager.deleteBackup(id),
+        },
+        signal,
+    );
 
     // About dialog
-    const aboutDialog = new AboutDialog();
-    const keybindingsDialog = new KeybindingsDialog();
+    const aboutDialog = new AboutDialog(signal);
+    const keybindingsDialog = new KeybindingsDialog(signal);
 
     // `?` opens the shortcut list from anywhere on the canvas. Deliberately not
     // routed through InputManager: this is chrome, not a canvas action, and it
     // must stay silent while a panel field or the text overlay has focus —
     // those own their keys, and there `?` is simply a character being typed.
-    window.addEventListener('keydown', (e: KeyboardEvent) => {
-        if (e.key !== '?' || e.metaKey || e.ctrlKey || e.altKey) return;
-        const t = e.target as HTMLElement | null;
-        const tag = t?.tagName;
-        if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA' || t?.isContentEditable)
-            return;
-        e.preventDefault();
-        keybindingsDialog.toggle();
-    });
+    window.addEventListener(
+        'keydown',
+        (e: KeyboardEvent) => {
+            if (e.key !== '?' || e.metaKey || e.ctrlKey || e.altKey) return;
+            const t = e.target as HTMLElement | null;
+            const tag = t?.tagName;
+            if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA' || t?.isContentEditable)
+                return;
+            e.preventDefault();
+            keybindingsDialog.toggle();
+        },
+        { signal },
+    );
 
     // App menu (top-left)
-    new AppMenu(el<HTMLButtonElement>('app-menu-btn'), {
-        onNew: () => documentManager.create(),
-        onOpen: () => documentManager.openFromPicker().catch(console.error),
-        onSave: () => fileService.saveActive().catch(console.error),
-        onSaveAs: () => fileService.saveActiveAs().catch(console.error),
-        onImportSVG: () => ui.importSVGViaPicker(),
-        onExport: () => exportDialog.open(),
-        onAddArtboard: () => ui.addArtboard(),
-        onBackups: () => backupDialog.open().catch(console.error),
-        onShortcuts: () => keybindingsDialog.open(),
-        onAbout: () => aboutDialog.open(),
-    });
+    new AppMenu(
+        el<HTMLButtonElement>('app-menu-btn'),
+        {
+            onNew: () => documentManager.create(),
+            onOpen: () => documentManager.openFromPicker().catch(console.error),
+            onSave: () => fileService.saveActive().catch(console.error),
+            onSaveAs: () => fileService.saveActiveAs().catch(console.error),
+            onImportSVG: () => ui.importSVGViaPicker(),
+            onExport: () => exportDialog.open(),
+            onAddArtboard: () => ui.addArtboard(),
+            onBackups: () => backupDialog.open().catch(console.error),
+            onShortcuts: () => keybindingsDialog.open(),
+            onAbout: () => aboutDialog.open(),
+        },
+        signal,
+    );
 
     // Choose the initial document set. Standalone app: restore the previous
     // session. Embedded host: open exactly one document it controls.
@@ -595,9 +612,12 @@ export async function createEditor(
             return runStress({ scene: wasmScene, renderer, wasm: wasmScene.wasm }, opts);
         },
         destroy: () => {
+            input.dispose(); // first: it commits text still being typed
+            teardown.abort();
             presence.dispose();
+            documentManager.dispose(); // first: it stores what is still unsaved
             ui.dispose();
-            (renderer as { stop?: () => void }).stop?.();
+            renderer.destroy();
             container.innerHTML = '';
         },
     };

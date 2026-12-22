@@ -81,7 +81,8 @@ export class Toolbar {
     private pressTimer: number | null = null;
     private suppressClick = false;
 
-    constructor(el: HTMLElement, ui: UIEngine) {
+    /** `signal` aborts when the editor is destroyed. */
+    constructor(el: HTMLElement, ui: UIEngine, signal: AbortSignal) {
         this.el = el;
         this.ui = ui;
         this.render();
@@ -93,9 +94,10 @@ export class Toolbar {
             (e) => {
                 if (this.flyout && !this.flyout.contains(e.target as Node)) this.closeFlyout();
             },
-            true,
+            { capture: true, signal },
         );
-        window.addEventListener('blur', () => this.closeFlyout());
+        window.addEventListener('blur', () => this.closeFlyout(), { signal });
+        signal.addEventListener('abort', () => this.closeFlyout());
     }
 
     /** Group index containing a tool id, or -1. */

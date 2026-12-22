@@ -26,13 +26,37 @@ interface NodeBounds {
  */
 function collectBounds(scene: WasmScene, ids: number[]): NodeBounds[] {
     const out: NodeBounds[] = [];
-    for (const id of ids) {
+    // A member selected along with its group already goes where the group goes.
+    for (const id of scene.dedupSelection(ids)) {
         const b = scene.getMeasuredNodeBounds(id);
         if (b[2] > b[0] || b[3] > b[1]) {
             out.push({ id, minX: b[0], minY: b[1], maxX: b[2], maxY: b[3] });
         }
     }
     return out;
+}
+
+interface Move {
+    id: number;
+    dx: number;
+    dy: number;
+}
+
+/** Apply world-space moves as one undo step and one engine call — a call per node
+ *  re-measures the group around them every time.
+ *
+ *  The deltas are measured off WORLD bounds, so they have to be moved in world
+ *  space — inside a scaled or rotated group a raw local move lands somewhere
+ *  else entirely. */
+function applyMoves(scene: WasmScene, moves: Move[]): void {
+    scene.saveMoveHistory();
+    scene.engine!.move_nodes(
+        JSON.stringify(
+            moves.map(({ id, dx, dy }) => ({ id, ...scene.worldDeltaToLocal(id, dx, dy) })),
+        ),
+    );
+    scene.invalidateCache();
+    scene.autosave?.trigger();
 }
 
 /** Align selected nodes to the selection's union bounds. One undo step. */
@@ -47,7 +71,7 @@ export function alignSelection(scene: WasmScene, ids: number[], mode: AlignMode)
     const uCx = (uMinX + uMaxX) / 2;
     const uCy = (uMinY + uMaxY) / 2;
 
-    scene.saveMoveHistory();
+    const moves: Move[] = [];
     for (const it of items) {
         let dx = 0,
             dy = 0;
@@ -72,14 +96,11 @@ export function alignSelection(scene: WasmScene, ids: number[], mode: AlignMode)
                 break;
         }
         if (dx !== 0 || dy !== 0) {
-            // The deltas above are measured off WORLD bounds, so they have to
-            // be moved in world space — inside a scaled or rotated group a raw
-            // local move lands somewhere else entirely.
-            scene.moveNodeWorld(it.id, dx, dy);
+            moves.push({ id: it.id, dx, dy });
         }
     }
-    scene.invalidateCache();
-    scene.autosave?.trigger();
+    if (moves.length === 0) return; // already aligned — nothing to undo
+    applyMoves(scene, moves);
     logAppEvent('alignment_action', { mode: mode, count: ids.length, type: 'align' });
 }
 
@@ -99,17 +120,20 @@ export function distributeSelection(scene: WasmScene, ids: number[], axis: 'h' |
     const totalSize = sorted.reduce((s, it) => s + size(it), 0);
     const gap = (spanEnd - spanStart - totalSize) / (sorted.length - 1);
 
-    scene.saveMoveHistory();
+    const moves: Move[] = [];
     let cursor = spanStart;
     for (const it of sorted) {
         const delta = cursor - min(it);
         if (Math.abs(delta) > 0.01) {
-            if (axis === 'h') scene.moveNodeWorld(it.id, delta, 0);
-            else scene.moveNodeWorld(it.id, 0, delta);
+            moves.push({
+                id: it.id,
+                dx: axis === 'h' ? delta : 0,
+                dy: axis === 'h' ? 0 : delta,
+            });
         }
         cursor += size(it) + gap;
     }
-    scene.invalidateCache();
-    scene.autosave?.trigger();
+    if (moves.length === 0) return; // already even — nothing to undo
+    applyMoves(scene, moves);
     logAppEvent('alignment_action', { axis: axis, count: ids.length, type: 'distribute' });
 }

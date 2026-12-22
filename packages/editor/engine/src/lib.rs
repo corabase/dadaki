@@ -733,7 +733,9 @@ fn default_opacity() -> f32 { 1.0 }
 
 // ─── Precise Path Hit-Testing ───────────────────────────────────────────────────
 
-/// World-space pick tolerance in document pixels (scaled to local space at use).
+/// Pick tolerance in SCREEN pixels. The host divides by its zoom before a hit
+/// test (`set_hit_zoom`): held in document units it was a 160px halo
+/// around every line at 40×, and a third of a pixel zoomed out to 10%.
 const HIT_TOLERANCE: f32 = 4.0;
 
 /// Grow `min`/`max` to contain a cubic Bézier exactly: the two endpoints, plus
@@ -899,24 +901,32 @@ fn dist_sq_to_polyline(poly: &[Vec2], p: Vec2, closed: bool) -> f32 {
     best
 }
 
+/// Is `p` within `tol` of contour `sp` or of a stroke painted along it?
+///
+/// A centred stroke reaches half its width either way. An inner or outer one
+/// reaches its whole width, but only on its own side.
+fn stroke_hit(all: &[Subpath], sp: &Subpath, style: &Style, p: Vec2, tol: f32) -> bool {
+    let poly = flatten_subpath(sp);
+    if poly.len() < 2 {
+        return false;
+    }
+    let dist = dist_sq_to_polyline(&poly, p, sp.closed).sqrt();
+    if tol > 0.0 && dist <= tol {
+        return true;
+    }
+    style.strokes.iter().filter(|s| s.paint.is_some() && s.width > 0.0).any(|s| match &s.alignment {
+        StrokeAlignment::Center => dist <= s.width * 0.5 + tol,
+        side => dist <= s.width + tol
+            && point_in_path_fill(all, p, style.fill_rule == 1) == matches!(side, StrokeAlignment::Inner),
+    })
+}
+
+
 /// Hit test a path node in local space: stroke outline first (within
 /// stroke_width/2 + tolerance), then fill containment if the path is filled.
 fn path_hit(subpaths: &[Subpath], style: &Style, p: Vec2, tol: f32) -> bool {
-    let max_stroke_w = style.strokes.iter()
-        .filter(|s| s.paint.is_some())
-        .map(|s| s.width)
-        .fold(0.0f32, f32::max);
-    let stroke_reach = if max_stroke_w > 0.0 {
-        max_stroke_w * 0.5 + tol
-    } else {
-        tol
-    };
-    let reach_sq = stroke_reach * stroke_reach;
-    for sp in subpaths {
-        let poly = flatten_subpath(sp);
-        if poly.len() >= 2 && dist_sq_to_polyline(&poly, p, sp.closed) <= reach_sq {
-            return true;
-        }
+    if subpaths.iter().any(|sp| stroke_hit(subpaths, sp, style, p, tol)) {
+        return true;
     }
     if !style.fills.is_empty() {
         return point_in_path_fill(subpaths, p, style.fill_rule == 1);
@@ -932,6 +942,37 @@ fn path_hit(subpaths: &[Subpath], style: &Style, p: Vec2, tol: f32) -> bool {
 // rendering, hit-testing, boolean ops or export. Editing a vertex therefore
 // keeps its rounding: a rectangle whose corner is dragged becomes a trapezoid
 // that is still rounded, exactly like Figma.
+
+/// An ellipse about the origin as one closed subpath of four Bézier arcs.
+pub(crate) fn ellipse_subpaths(rx: f32, ry: f32) -> Vec<Subpath> {
+    let k: f32 = 0.5522847498;
+    let (kx, ky) = (rx * k, ry * k);
+    let arc = |x: f32, y: f32, tx: f32, ty: f32| PathPoint {
+        x,
+        y,
+        cp1: Vec2::new(x - tx, y - ty),
+        cp2: Vec2::new(x + tx, y + ty),
+        corner_radius: 0.0,
+    };
+    vec![Subpath {
+        points: vec![arc(0.0, -ry, kx, 0.0), arc(rx, 0.0, 0.0, ky), arc(0.0, ry, -kx, 0.0), arc(-rx, 0.0, 0.0, -ky)],
+        closed: true,
+    }]
+}
+
+/// The furthest a unit vector can be stretched by a transform's linear part
+/// (its larger singular value).
+fn max_scale(m: &Mat3) -> f32 {
+    let (a, b, c, d) = (m.x_axis.x, m.x_axis.y, m.y_axis.x, m.y_axis.y);
+    let half = (a * a + b * b + c * c + d * d) * 0.5;
+    let det = a * d - b * c;
+    (half + (half * half - det * det).max(0.0).sqrt()).sqrt()
+}
+
+/// Reach of the biggest line-ending marker, in stroke widths: an arrow's back
+/// corners sit 3.4 behind the tip and 2.1 to the side (`drawMarker`).
+const MARKER_REACH: f32 = 4.0;
+
 
 /// The four corners of a `width`×`height` rect as one closed subpath, each
 /// vertex carrying `corner_radius`.
@@ -1458,7 +1499,32 @@ pub struct Engine {
     clipboard: HashMap<u32, Node>,
     /// The cut roots, in cut order — `clipboard` also holds their descendants.
     clipboard_roots: Vec<u32>,
+    /// Arrowheads and text-on-path links of the cut nodes, under their original
+    /// ids. The document's own entries go when the nodes do.
+    clipboard_markers: BTreeMap<u32, NodeMarkers>,
+    clipboard_text_paths: BTreeMap<u32, u32>,
+    /// Live Paint on the cut nodes. It belongs to the regions they form rather
+    /// than to the nodes, and those regions are gone by the time of the paste.
+    clipboard_fills: Vec<vector_network::PendingFill>,
+    clipboard_edges: Vec<vector_network::PaintedEdge>,
+    /// Image and font bytes that undo has taken out of the scene but redo may
+    /// ask for again. History snapshots refer to these by key instead of
+    /// carrying the bytes (see `serialize_history`), so an entry lives either
+    /// in the scene or in here, never both. Session state, never serialized.
+    image_archive: HashMap<u32, ImageData>,
+    font_archive: Vec<FontFace>,
     render_buffer: Vec<u8>,
+    /// World-space pick tolerance, `HIT_TOLERANCE` over the host's zoom.
+    hit_tolerance: f32,
+    /// How far any node's paint has reached past its indexed box since the last
+    /// full rebuild. Only ever grows in between, so it can be too generous but
+    /// never too small: it widens the R-tree query, and each candidate is then
+    /// tested against its own paint box.
+    max_spill: f32,
+    /// Depth of nested `begin_batch` calls, and the groups waiting for the
+    /// outermost `end_batch` to measure them.
+    batch_depth: u32,
+    batch_groups: HashSet<u32>,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -1613,6 +1679,12 @@ pub struct FontFace {
     pub source: String,
 }
 
+impl FontFace {
+    fn same_face(&self, other: &FontFace) -> bool {
+        self.family == other.family && self.weight == other.weight && self.italic == other.italic
+    }
+}
+
 fn default_document_size() -> f32 { 1000.0 }
 fn default_line_height() -> f32 { 1.2 }
 fn default_font_weight() -> u16 { 400 }
@@ -1666,7 +1738,17 @@ impl Engine {
             dirty_boolean_groups: HashSet::new(),
             clipboard: HashMap::new(),
             clipboard_roots: Vec::new(),
+            clipboard_markers: BTreeMap::new(),
+            clipboard_text_paths: BTreeMap::new(),
+            clipboard_fills: Vec::new(),
+            clipboard_edges: Vec::new(),
+            image_archive: HashMap::new(),
+            font_archive: Vec::new(),
             render_buffer: Vec::new(),
+            hit_tolerance: HIT_TOLERANCE,
+            max_spill: 0.0,
+            batch_depth: 0,
+            batch_groups: HashSet::new(),
         }
     }
 
@@ -1711,12 +1793,7 @@ impl Engine {
         if self.has_live_paint() {
             self.ensure_network_clean();
         }
-        let envelope = AABB::from_corners([min_x, min_y], [max_x, max_y]);
-        let visible_set: HashSet<u32> = self
-            .spatial_index
-            .locate_in_envelope_intersecting(&envelope)
-            .map(|node| node.id)
-            .collect();
+        let visible_set = self.painted_set(min_x, min_y, max_x, max_y);
         self.build_render_buffer(visible_set, sprite_roots);
     }
 
@@ -2343,6 +2420,7 @@ impl Engine {
 
     fn mark_dirty(&mut self, id: u32) {
         self.dirty_flags.insert(id, true);
+        self.note_spill(id); // the style may be what changed
         // Invalidate the Live Paint network so faces recompute on next query.
         // Only edits inside (or of) a Live Paint group matter — skip the rebuild
         // for edits elsewhere (big win on busy documents). With no flagged group
@@ -2972,6 +3050,7 @@ impl Engine {
         if let Some(spatial_node) = self.compute_spatial_node(id) {
             self.spatial_index.insert(spatial_node);
             self.node_to_spatial.insert(id, spatial_node);
+            self.note_spill(id);
         }
     }
 
@@ -3023,9 +3102,13 @@ impl Engine {
         }
 
         let node = self.scene.nodes.get(&id)?;
-        let transform_bytes = self.global_transforms.get(&id)?;
+        let transform = Mat3::from_cols_array(self.global_transforms.get(&id)?);
+        Some(SpatialNode { id, aabb: Self::leaf_aabb(node, transform) })
+    }
+
+    /// The box of one non-group node's outline as seen through `transform`.
+    fn leaf_aabb(node: &Node, transform: Mat3) -> AABB<[f32; 2]> {
         {
-            let transform = Mat3::from_cols_array(transform_bytes);
             let aabb = match node.geometry {
                 // A rounded rect's corner arcs are tangent to its edges, so in
                 // LOCAL space the sharp corners and the rounded outline share a
@@ -3115,8 +3198,7 @@ impl Engine {
                     AABB::from_corners([min_x, min_y], [max_x, max_y])
                 }
             };
-
-            Some(SpatialNode { id, aabb })
+            aabb
         }
     }
 
@@ -3217,6 +3299,7 @@ impl Engine {
     pub fn update_all_spatial_indices(&mut self) {
         self.spatial_index = RTree::new();
         self.node_to_spatial.clear();
+        self.max_spill = 0.0;
         // Process nodes bottom-up (leaves before groups) so that group bounds
         // can read child entries from node_to_spatial, collecting every entry
         // and then packing the R-tree in one `bulk_load`. Inserting nodes one
@@ -3255,6 +3338,7 @@ impl Engine {
         }
         if let Some(spatial_node) = self.compute_spatial_node(id) {
             self.node_to_spatial.insert(id, spatial_node);
+            self.note_spill(id);
             out.push(spatial_node);
         }
     }
@@ -3266,6 +3350,55 @@ impl Engine {
     }
 
     pub fn remove_node(&mut self, id: u32) {
+        self.remove_many(&[id]);
+    }
+
+    /// Remove several nodes (a JSON array of ids), refreshing each group they
+    /// leave once rather than once per node.
+    pub fn remove_nodes(&mut self, ids_json: &str) {
+        let ids: Vec<u32> = serde_json::from_str(ids_json).unwrap_or_default();
+        self.remove_many(&ids);
+    }
+
+    fn remove_many(&mut self, ids: &[u32]) {
+        let parents = self.parents_of(ids);
+        for &id in ids {
+            self.remove_subtree(id);
+        }
+        self.refresh_group_bounds(&parents);
+    }
+
+    /// The distinct parents of `ids`, to refresh once they have moved out.
+    fn parents_of(&self, ids: &[u32]) -> HashSet<u32> {
+        ids.iter()
+            .filter_map(|id| self.scene.nodes.get(id).and_then(|n| n.parent))
+            .collect()
+    }
+
+    /// Re-measure these groups and every group above them, each exactly once
+    /// and deepest first, since a group's box is read from its children's.
+    /// Ids that no longer exist are skipped.
+    fn refresh_group_bounds(&mut self, groups: &HashSet<u32>) {
+        let mut depths: HashMap<u32, u32> = HashMap::new();
+        for &start in groups {
+            let mut current = Some(start);
+            while let Some(id) = current {
+                let Some(node) = self.scene.nodes.get(&id) else { break };
+                if depths.contains_key(&id) {
+                    break;
+                }
+                current = node.parent;
+                depths.insert(id, self.depth_from_root(id));
+            }
+        }
+        let mut ordered: Vec<(u32, u32)> = depths.into_iter().collect();
+        ordered.sort_by(|a, b| b.1.cmp(&a.1));
+        for (id, _) in ordered {
+            self.update_spatial_index(id);
+        }
+    }
+
+    fn remove_subtree(&mut self, id: u32) {
         // Removing a member (or the group itself) changes a Live Paint network,
         // so invalidate it while the node still exists to be classified.
         if self.is_in_any_live_paint(id) {
@@ -3295,9 +3428,14 @@ impl Engine {
                 self.spatial_index.remove(&old_node);
             }
 
-            let children = node.children.clone();
-            for child_id in children {
-                self.remove_node(child_id);
+            // Keyed by id, so they have to go with it: ids are reissued once the
+            // document is reopened, and the next shape to get this one would
+            // wear its arrowhead.
+            self.scene.markers.remove(&id);
+            self.scene.text_paths.retain(|&text, &mut path| text != id && path != id);
+
+            for child_id in node.children {
+                self.remove_subtree(child_id);
             }
         }
     }
@@ -3308,7 +3446,8 @@ impl Engine {
     /// surface it.
     pub fn deserialize_scene(&mut self, data: &[u8]) -> bool {
         match proto::deserialize_snapshot(data) {
-            Some((scene, next_id)) => {
+            Some((mut scene, next_id)) => {
+                self.rehydrate_blobs(&mut scene);
                 self.scene = scene;
                 // Undo restores the snapshot's counter verbatim, which keeps a
                 // snapshot round-trip byte-identical. Non-recycling is handled
@@ -3406,7 +3545,19 @@ impl Engine {
         self.update_node_global_transform(id);
         self.update_spatial_index_recursive(id);
         self.update_ancestor_group_bounds(id);
+        self.mark_moved(id);
+    }
+
+    /// `mark_dirty` for an edit that only changed the node's own transform. A
+    /// boolean group's outline is cached in the group's own frame, so moving
+    /// the group does not make it stale; recomputing it anyway ran the path
+    /// ops, and threw away the render caches, on every frame of the drag.
+    fn mark_moved(&mut self, id: u32) {
+        let was_stale = self.dirty_boolean_groups.contains(&id);
         self.mark_dirty(id);
+        if !was_stale {
+            self.dirty_boolean_groups.remove(&id);
+        }
     }
 
     fn update_node_global_transform(&mut self, id: u32) {
@@ -3486,6 +3637,10 @@ impl Engine {
     /// cycle in `parent` links makes this loop *forever* rather than overflow,
     /// hanging the tab with no crash to diagnose.
     fn update_ancestor_group_bounds(&mut self, id: u32) {
+        if self.batch_depth > 0 {
+            self.batch_groups.extend(self.scene.nodes.get(&id).and_then(|n| n.parent));
+            return;
+        }
         let mut current = id;
         let mut visited = HashSet::from([id]);
         while let Some(parent_id) = self.scene.nodes.get(&current).and_then(|n| n.parent) {
@@ -3499,6 +3654,23 @@ impl Engine {
                 self.update_spatial_index(parent_id);
             }
             current = parent_id;
+        }
+    }
+
+    /// Start a run of per-node edits whose groups are measured once, at the
+    /// matching `end_batch`, instead of after every edit. Each edit re-unions
+    /// all of its groups' descendants, so a gesture over N members of one group
+    /// cost N × O(N): 460ms a frame at a thousand. Until the batch ends a
+    /// group's own bounds are stale; everything else is current. Nests.
+    pub fn begin_batch(&mut self) {
+        self.batch_depth += 1;
+    }
+
+    pub fn end_batch(&mut self) {
+        self.batch_depth = self.batch_depth.saturating_sub(1);
+        if self.batch_depth == 0 {
+            let groups = std::mem::take(&mut self.batch_groups);
+            self.refresh_group_bounds(&groups);
         }
     }
 
@@ -3557,7 +3729,7 @@ impl Engine {
         for &id in &touched {
             self.update_node_global_transform(id);
             self.update_spatial_index_recursive(id);
-            self.mark_dirty(id);
+            self.mark_moved(id);
         }
 
         // Collect the distinct group ancestors and how deep each sits.
@@ -3582,6 +3754,15 @@ impl Engine {
         for (group_id, _) in ordered {
             self.update_spatial_index(group_id);
         }
+    }
+
+    /// The top-level node `id` sits under — itself, when it is one.
+    fn root_of(&self, id: u32) -> u32 {
+        let mut current = id;
+        while let Some(parent_id) = self.scene.nodes.get(&current).and_then(|n| n.parent) {
+            current = parent_id;
+        }
+        current
     }
 
     /// Number of parent links between `id` and the root.
@@ -3944,6 +4125,47 @@ impl Engine {
         proto::serialize_snapshot(&self.scene, self.next_id)
     }
 
+    /// `serialize_scene` for the undo stack: identical except that image and
+    /// font bytes are left out, to be put back by `deserialize_scene` from what
+    /// this engine already holds.
+    ///
+    /// Every edit pushes one of these and the stack keeps 50. With the bytes
+    /// inside, one 5 MB photo made each nudge copy 5 MB and the stack hold
+    /// 250 MB of the same picture. Only meaningful to the engine that wrote it;
+    /// anything leaving the session wants `serialize_scene` or `serialize_proto`.
+    pub fn serialize_history(&self) -> Vec<u8> {
+        proto::serialize_history_snapshot(&self.scene, self.next_id)
+    }
+
+    /// Give a scene restored from history its image and font bytes back, and
+    /// archive the ones only the outgoing scene had.
+    fn rehydrate_blobs(&mut self, scene: &mut Scene) {
+        self.image_archive.extend(std::mem::take(&mut self.scene.images));
+        for face in std::mem::take(&mut self.scene.fonts) {
+            self.font_archive.retain(|f| !f.same_face(&face));
+            self.font_archive.push(face);
+        }
+        let archive = &mut self.image_archive;
+        scene.images.retain(|id, img| match archive.remove(id) {
+            Some(kept) if img.bytes.is_empty() => {
+                *img = kept;
+                true
+            }
+            _ => !img.bytes.is_empty(),
+        });
+        let archive = &mut self.font_archive;
+        scene.fonts.retain_mut(|face| {
+            let kept = archive.iter().position(|f| f.same_face(face)).map(|i| archive.swap_remove(i));
+            match kept {
+                Some(kept) if face.bytes.is_empty() => {
+                    *face = kept;
+                    true
+                }
+                _ => !face.bytes.is_empty(),
+            }
+        });
+    }
+
     /// Returns a pointer to a 9-element f32 array in Skia row-major format.
     /// This transposes from the internal column-major storage.
     pub fn get_node_transform_ptr(&mut self, id: u32) -> *const f32 {
@@ -3977,11 +4199,18 @@ impl Engine {
     fn pick_at(&self, x: f32, y: f32) -> Option<u32> {
         // Walk the scene in reverse draw order (topmost first) and return the first hit.
         // This ensures we always pick the visually topmost element.
-        let point = [x, y];
-        
-        // Quick spatial filter first
+        // Quick spatial filter first. The index holds bare geometry, and a
+        // straight line's box has no thickness at all: looked up by the exact
+        // point, a horizontal or vertical line could not be clicked, nor any
+        // stroke outside its outline. So search as far as a stroke can reach.
+        let pad = self.max_spill + self.hit_tolerance;
         let candidate_ids: std::collections::HashSet<u32> = self.spatial_index
-            .locate_all_at_point(&point)
+            .locate_in_envelope_intersecting(&AABB::from_corners([x - pad, y - pad], [x + pad, y + pad]))
+            .filter(|n| {
+                let reach = self.stroke_reach(n.id) + self.hit_tolerance;
+                let (lo, hi) = (n.aabb.lower(), n.aabb.upper());
+                x >= lo[0] - reach && x <= hi[0] + reach && y >= lo[1] - reach && y <= hi[1] + reach
+            })
             .map(|n| n.id)
             .collect();
         
@@ -4063,6 +4292,27 @@ impl Engine {
             }
         }
         None
+    }
+
+    /// How far, in world units, a node's widest painted stroke can lie from its
+    /// outline.
+    fn stroke_reach(&self, id: u32) -> f32 {
+        let (Some(node), Some(m)) = (self.scene.nodes.get(&id), self.global_transforms.get(&id)) else {
+            return 0.0;
+        };
+        let widest = node.style.strokes.iter()
+            .filter(|s| s.paint.is_some())
+            .map(|s| s.width)
+            .fold(0.0f32, f32::max);
+        if widest > 0.0 { widest * max_scale(&Mat3::from_cols_array(m)) } else { 0.0 }
+    }
+
+    /// Set the pick tolerance for the hit tests that follow, in screen pixels
+    /// over zoom.
+    pub fn set_hit_zoom(&mut self, zoom: f32) {
+        if zoom.is_finite() && zoom > 0.0 {
+            self.hit_tolerance = HIT_TOLERANCE / zoom;
+        }
     }
 
     /// The Live Paint group whose face pass replaces this node's own fill, if
@@ -4151,7 +4401,7 @@ impl Engine {
         let det = (global_transform.x_axis.x * global_transform.y_axis.y
             - global_transform.x_axis.y * global_transform.y_axis.x)
             .abs();
-        let local_tol = HIT_TOLERANCE / det.sqrt().max(1e-6);
+        let local_tol = self.hit_tolerance / det.sqrt().max(1e-6);
         // The same style minus its fills: `path_hit` then tests the outline only.
         let mut style = node.style.clone();
         style.fills.clear();
@@ -4199,13 +4449,13 @@ impl Engine {
         let global_transform = Mat3::from_cols_array(transform_bytes);
         let local_point = global_transform.inverse().transform_point2(Vec2::new(x, y));
 
-        // Local-space tolerance: HIT_TOLERANCE is in world pixels, so
+        // Local-space tolerance: `hit_tolerance` is in world units, so
         // divide by the transform's average scale factor.
         let local_tol = {
             let det = (global_transform.x_axis.x * global_transform.y_axis.y
                 - global_transform.x_axis.y * global_transform.y_axis.x)
                 .abs();
-            HIT_TOLERANCE / det.sqrt().max(1e-6)
+            self.hit_tolerance / det.sqrt().max(1e-6)
         };
 
         if node.node_type == NodeType::Group {
@@ -4220,13 +4470,15 @@ impl Engine {
 
         match node.geometry {
             Geometry::Rect { width, height } | Geometry::Image { width, height, .. } => {
-                local_point.x >= 0.0 && local_point.x <= width &&
-                local_point.y >= 0.0 && local_point.y <= height
+                (local_point.x >= 0.0 && local_point.x <= width &&
+                local_point.y >= 0.0 && local_point.y <= height)
+                    || (node.node_type == NodeType::Rect && self.on_stroke(node, local_point))
             },
             Geometry::Ellipse { radius_x, radius_y } => {
                 let dx = local_point.x;
                 let dy = local_point.y;
                 (dx * dx) / (radius_x * radius_x) + (dy * dy) / (radius_y * radius_y) <= 1.0
+                    || self.on_stroke(node, local_point)
             },
             Geometry::Path { ref subpaths, .. } => {
                 // Precise geometric test against the actual outline.
@@ -4239,6 +4491,22 @@ impl Engine {
                 local_point.y >= y0 && local_point.y <= y1
             },
         }
+    }
+
+    /// Is this local point on the painted stroke of a rect or ellipse? Half of a
+    /// thick border lies outside the shape, and clicking it used to miss.
+    fn on_stroke(&self, node: &Node, p: Vec2) -> bool {
+        if !node.style.strokes.iter().any(|s| s.paint.is_some() && s.width > 0.0) {
+            return false;
+        }
+        let outline = match node.geometry {
+            Geometry::Rect { width, height } => {
+                round_subpaths(&rect_subpaths(width, height, node.style.corner_radius))
+            }
+            Geometry::Ellipse { radius_x, radius_y } => ellipse_subpaths(radius_x, radius_y),
+            _ => return false,
+        };
+        outline.iter().any(|sp| stroke_hit(&outline, sp, &node.style, p, 0.0))
     }
 
     /// True when the point falls outside a mask that covers this node.
@@ -4365,6 +4633,19 @@ impl Engine {
             .map(|node| node.id)
             .collect();
         
+        self.in_draw_order(&visible_set)
+    }
+
+    /// `get_visible_nodes` for drawing: the nodes whose PAINT can reach the
+    /// rect, not just their geometry. A marquee wants the first, a canvas the
+    /// second — culled by geometry, a thick stroke or a soft shadow vanished as
+    /// soon as the outline itself left the view, and at every seam of a tiled
+    /// export.
+    pub fn get_painted_nodes(&self, min_x: f32, min_y: f32, max_x: f32, max_y: f32) -> Vec<u32> {
+        self.in_draw_order(&self.painted_set(min_x, min_y, max_x, max_y))
+    }
+
+    fn in_draw_order(&self, visible_set: &HashSet<u32>) -> Vec<u32> {
         if visible_set.is_empty() {
             return Vec::new();
         }
@@ -4372,9 +4653,154 @@ impl Engine {
         // Walk scene tree in draw order, filtering to visible set
         let mut result = Vec::with_capacity(visible_set.len());
         for &root_id in &self.scene.root_nodes {
-            self.collect_visible_in_order(root_id, &visible_set, &mut result);
+            self.collect_visible_in_order(root_id, visible_set, &mut result);
         }
         result
+    }
+
+    fn painted_set(&self, min_x: f32, min_y: f32, max_x: f32, max_y: f32) -> HashSet<u32> {
+        let pad = self.max_spill;
+        let wide = AABB::from_corners([min_x - pad, min_y - pad], [max_x + pad, max_y + pad]);
+        let reaches = |b: &[f32; 4]| b[0] <= max_x && b[2] >= min_x && b[1] <= max_y && b[3] >= min_y;
+        let mut set: HashSet<u32> = self
+            .spatial_index
+            .locate_in_envelope_intersecting(&wide)
+            .filter(|n| self.paint_box(n).map_or(false, |b| reaches(&b)))
+            .map(|n| n.id)
+            .collect();
+        // Text on a path is drawn along the path, wherever its own box happens
+        // to be parked, so the query above can miss it by any distance.
+        for &text in self.scene.text_paths.keys() {
+            if let Some(b) = self.node_to_spatial.get(&text).and_then(|n| self.paint_box(n)) {
+                if reaches(&b) {
+                    set.insert(text);
+                } else {
+                    set.remove(&text);
+                }
+            }
+        }
+        set
+    }
+
+    /// World box `[minX, minY, maxX, maxY]` a node paints in; for a group, all
+    /// of its visible descendants together. Never too small, sometimes a little
+    /// too big (text is estimated) — for culling and for sizing a buffer, not
+    /// for layout.
+    pub fn get_paint_bounds(&self, id: u32) -> Vec<f32> {
+        let mut acc = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
+        let mut stack = vec![id];
+        let mut seen = HashSet::new();
+        while let Some(n) = stack.pop() {
+            let Some(node) = self.scene.nodes.get(&n) else { continue };
+            if !seen.insert(n) || (!node.visible && n != id) {
+                continue;
+            }
+            if node.node_type == NodeType::Group && node.boolean_op.is_none() {
+                stack.extend(&node.children);
+                continue;
+            }
+            if let Some(b) = self.node_to_spatial.get(&n).and_then(|s| self.paint_box(s)) {
+                acc = [acc[0].min(b[0]), acc[1].min(b[1]), acc[2].max(b[2]), acc[3].max(b[3])];
+            }
+        }
+        if acc[0] > acc[2] {
+            return self.get_node_bounds(id);
+        }
+        acc.to_vec()
+    }
+
+    /// The world box one indexed node's paint stays inside.
+    fn paint_box(&self, entry: &SpatialNode) -> Option<[f32; 4]> {
+        let id = entry.id;
+        let node = self.scene.nodes.get(&id)?;
+        let (lo, hi) = (entry.aabb.lower(), entry.aabb.upper());
+        let mut b = [lo[0], lo[1], hi[0], hi[1]];
+        if node.node_type == NodeType::Group && node.boolean_op.is_none() {
+            return Some(b); // paints nothing itself; its members have their own
+        }
+        let m = Mat3::from_cols_array(self.global_transforms.get(&id)?);
+
+        if let Geometry::Text { ref content, font_size, line_height, text_align, letter_spacing, .. } = node.geometry {
+            if let Some(path) = self.scene.text_paths.get(&id).and_then(|p| self.node_to_spatial.get(p)) {
+                // Glyphs ride on the path's world outline at their own size.
+                let (lo, hi) = (path.aabb.lower(), path.aabb.upper());
+                let pad = font_size * 1.5 * max_scale(&m).max(1.0);
+                b = [lo[0] - pad, lo[1] - pad, hi[0] + pad, hi[1] + pad];
+            } else {
+                // The indexed box guesses 0.6em a glyph. Capitals, CJK and emoji
+                // run to twice that, and accents and descenders leave the line.
+                let [x0, y0, x1, y1] = text_local_bbox(content, font_size, line_height, text_align);
+                let longest = content.split('\n').map(|l| l.chars().count()).max().unwrap_or(0) as f32;
+                let extra = longest * (font_size * 0.7 + letter_spacing.max(0.0));
+                let (left, right) = match text_align {
+                    1 => (extra / 2.0, extra / 2.0),
+                    2 => (extra, 0.0),
+                    _ => (0.0, extra),
+                };
+                let slack = font_size * 0.5;
+                for (x, y) in [
+                    (x0 - left - slack, y0 - slack),
+                    (x1 + right + slack, y0 - slack),
+                    (x0 - left - slack, y1 + slack),
+                    (x1 + right + slack, y1 + slack),
+                ] {
+                    let p = m.transform_point2(Vec2::new(x, y));
+                    b = [b[0].min(p.x), b[1].min(p.y), b[2].max(p.x), b[3].max(p.y)];
+                }
+            }
+        }
+
+        let mut spill = 0.0f32;
+        let mut widest = 0.0f32;
+        for s in node.style.strokes.iter().filter(|s| s.paint.is_some()) {
+            widest = widest.max(s.width);
+            let side = match s.alignment {
+                StrokeAlignment::Center => s.width * 0.5,
+                StrokeAlignment::Outer => s.width,
+                StrokeAlignment::Inner => 0.0,
+            };
+            // A mitred corner runs out to `miter_limit` half-widths, a square
+            // cap to √2 of one.
+            let reach = match node.geometry {
+                Geometry::Ellipse { .. } => 1.0,
+                _ if s.join == 0 => s.miter_limit.max(std::f32::consts::SQRT_2),
+                _ => std::f32::consts::SQRT_2,
+            };
+            spill = spill.max(side * reach);
+        }
+        if self.scene.markers.contains_key(&id) {
+            spill = spill.max(widest * MARKER_REACH);
+        }
+        // Effects stack: each one works on the output of the one before.
+        for e in &node.style.effects {
+            spill += match e {
+                Effect::Blur { radius, radius_y } => 3.0 * radius.abs().max(radius_y.unwrap_or(0.0).abs()),
+                Effect::DropShadow { dx, dy, blur, .. } => dx.abs().max(dy.abs()) + 3.0 * blur.abs(),
+                Effect::ColorMatrix { .. } => 0.0,
+            };
+        }
+        let world = spill * max_scale(&m);
+        if world.is_finite() {
+            b = [b[0] - world, b[1] - world, b[2] + world, b[3] + world];
+        }
+        Some(b)
+    }
+
+    /// Keep `max_spill` covering this node. Called wherever a node's box, style
+    /// or decoration changes.
+    fn note_spill(&mut self, id: u32) {
+        let Some(entry) = self.node_to_spatial.get(&id) else { return };
+        // Text on a path is looked up by name, not by distance.
+        if self.scene.text_paths.contains_key(&id) {
+            return;
+        }
+        if let Some(b) = self.paint_box(entry) {
+            let (lo, hi) = (entry.aabb.lower(), entry.aabb.upper());
+            let spill = (lo[0] - b[0]).max(lo[1] - b[1]).max(b[2] - hi[0]).max(b[3] - hi[1]);
+            if spill.is_finite() {
+                self.max_spill = self.max_spill.max(spill);
+            }
+        }
     }
 
     /// Depth-first traversal collecting the hit-testable IDs in draw order.
@@ -4468,6 +4894,10 @@ impl Engine {
     pub fn convert_to_path(&mut self, id: u32) -> bool {
         let new_geometry = if let Some(node) = self.scene.nodes.get(&id) {
             match &node.geometry {
+                // A group carries a 0×0 Rect it never paints. Converting that
+                // turned the group into an empty path with its members still
+                // parented inside it: gone from the canvas, and no way in.
+                _ if node.node_type == NodeType::Group => None,
                 Geometry::Rect { width, height } => {
                     // Transfer the parametric corner radius onto each vertex so
                     // rounding is preserved non-destructively after conversion.
@@ -4478,20 +4908,8 @@ impl Engine {
                     })
                 }
                 Geometry::Ellipse { radius_x, radius_y } => {
-                    let rx = *radius_x;
-                    let ry = *radius_y;
-                    let k: f32 = 0.5522847498;
-                    let kx = rx * k;
-                    let ky = ry * k;
-                    // 4 cardinal points, closed subpath (no duplicate)
-                    let points = vec![
-                        PathPoint { x: 0.0, y: -ry, cp1: Vec2::new(-kx, -ry), cp2: Vec2::new(kx, -ry), corner_radius: 0.0 },
-                        PathPoint { x: rx,  y: 0.0, cp1: Vec2::new(rx, -ky),  cp2: Vec2::new(rx, ky),  corner_radius: 0.0 },
-                        PathPoint { x: 0.0, y: ry,  cp1: Vec2::new(kx, ry),   cp2: Vec2::new(-kx, ry), corner_radius: 0.0 },
-                        PathPoint { x: -rx, y: 0.0, cp1: Vec2::new(-rx, ky),  cp2: Vec2::new(-rx, -ky), corner_radius: 0.0 },
-                    ];
                     {
-                        let subpaths = vec![Subpath { points, closed: true }];
+                        let subpaths = ellipse_subpaths(*radius_x, *radius_y);
                         Some(Geometry::Path {
                             network: Some(NodeVectorNetwork::from_subpaths(&subpaths)),
                             subpaths,
@@ -4514,6 +4932,7 @@ impl Engine {
                 // field so it isn't double-applied.
                 node.style.corner_radius = 0.0;
                 self.update_spatial_index(id);
+                self.update_ancestor_group_bounds(id);
                 self.mark_dirty(id);
             }
             true
@@ -4599,13 +5018,15 @@ impl Engine {
                         }
                         if lo.x > hi.x { return; }
                         let (min_x, min_y, max_x, max_y) = (lo.x, lo.y, hi.x, hi.y);
-                        let old_w = (max_x - min_x).max(1e-3);
-                        let old_h = (max_y - min_y).max(1e-3);
-                        if (old_w - target_w).abs() < 0.02 && (old_h - target_h).abs() < 0.02 {
+                        // A straight line has an axis with nothing to scale.
+                        let ratio = |old: f32, target: f32| {
+                            if old <= 1e-3 || (old - target).abs() < 0.02 { 1.0 } else { target / old }
+                        };
+                        let sx = ratio(max_x - min_x, target_w);
+                        let sy = ratio(max_y - min_y, target_h);
+                        if sx == 1.0 && sy == 1.0 {
                             break;
                         }
-                        let sx = target_w / old_w;
-                        let sy = target_h / old_h;
                         for sp in subpaths.iter_mut() {
                             for pt in sp.points.iter_mut() {
                                 pt.x = min_x + (pt.x - min_x) * sx;
@@ -4641,8 +5062,11 @@ impl Engine {
         let bounds = self.get_node_bounds(id); // [min_x, min_y, max_x, max_y] world
         let old_w = (bounds[2] - bounds[0]).max(1e-3);
         let old_h = (bounds[3] - bounds[1]).max(1e-3);
-        let sx = new_w / old_w;
-        let sy = new_h / old_h;
+        // A flat axis (a group of level lines has no height) has nothing to
+        // scale. Dividing by it blew the axis up a thousandfold instead.
+        let ratio = |new: f32, old: f32| if old <= 1e-3 { 1.0 } else { new / old };
+        let sx = ratio(new_w, old_w);
+        let sy = ratio(new_h, old_h);
         let anchor = Vec2::new(bounds[0], bounds[1]);
 
         let global = match self.global_transforms.get(&id) {
@@ -4869,63 +5293,50 @@ impl Engine {
         };
         match node.node_type {
             NodeType::Group => {
-                let bounds = self.get_node_bounds(id);
-                if bounds[0] > bounds[2] {
-                    return [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
-                }
-                // Map the world-space corners back into this group's local space.
-                if let Some(gt) = self.global_transforms.get(&id) {
-                    let inv = Mat3::from_cols_array(gt).inverse();
-                    let mut min_x = f32::MAX;
-                    let mut min_y = f32::MAX;
-                    let mut max_x = f32::MIN;
-                    let mut max_y = f32::MIN;
-                    for &(wx, wy) in &[
-                        (bounds[0], bounds[1]),
-                        (bounds[2], bounds[1]),
-                        (bounds[2], bounds[3]),
-                        (bounds[0], bounds[3]),
-                    ] {
-                        let l = inv.transform_point2(Vec2::new(wx, wy));
-                        min_x = min_x.min(l.x);
-                        min_y = min_y.min(l.y);
-                        max_x = max_x.max(l.x);
-                        max_y = max_y.max(l.y);
+                // Measured in the group's OWN frame. Mapping the world box back
+                // instead gives a pivot that depends on how the group is
+                // currently turned, so rotating one to 30° and back to 0° left
+                // it somewhere else.
+                let mut acc = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
+                let mut stack = vec![(id, Mat3::IDENTITY)];
+                let mut visited = HashSet::new();
+                while let Some((cur, m)) = stack.pop() {
+                    if !visited.insert(cur) {
+                        continue;
                     }
-                    [min_x, min_y, max_x, max_y]
-                } else {
-                    [f32::MAX, f32::MAX, f32::MIN, f32::MIN]
-                }
-            }
-            _ => match &node.geometry {
-                Geometry::Rect { width, height } => [0.0, 0.0, *width, *height],
-                Geometry::Image { width, height, .. } => [0.0, 0.0, *width, *height],
-                Geometry::Ellipse { radius_x, radius_y } => {
-                    [-*radius_x, -*radius_y, *radius_x, *radius_y]
-                }
-                Geometry::Path { subpaths, .. } => {
-                    let mut min_x = f32::MAX;
-                    let mut max_x = f32::MIN;
-                    let mut min_y = f32::MAX;
-                    let mut max_y = f32::MIN;
-                    for sp in subpaths {
-                        for pt in &sp.points {
-                            min_x = min_x.min(pt.x);
-                            max_x = max_x.max(pt.x);
-                            min_y = min_y.min(pt.y);
-                            max_y = max_y.max(pt.y);
+                    let Some(n) = self.scene.nodes.get(&cur) else { continue };
+                    let b = if !matches!(n.node_type, NodeType::Group) {
+                        let aabb = Self::leaf_aabb(n, m);
+                        let (lo, hi) = (aabb.lower(), aabb.upper());
+                        [lo[0], lo[1], hi[0], hi[1]]
+                    } else if let Some(b) = self.boolean_outline_bounds(cur, Some(m)) {
+                        b
+                    } else {
+                        for child in &n.children {
+                            if let Some(c) = self.scene.nodes.get(child) {
+                                stack.push((*child, m * c.transform.to_mat3()));
+                            }
                         }
-                    }
-                    [min_x, min_y, max_x, max_y]
+                        continue;
+                    };
+                    acc = [acc[0].min(b[0]), acc[1].min(b[1]), acc[2].max(b[2]), acc[3].max(b[3])];
                 }
-                Geometry::Text { .. } => [f32::MAX, f32::MAX, f32::MIN, f32::MIN],
-            },
+                acc
+            }
+            // The outline's true extent, not its anchors': an arch drawn from
+            // two anchors has a flat anchor box, and pivoting on that swung it
+            // round its feet.
+            _ => {
+                let aabb = Self::leaf_aabb(node, Mat3::IDENTITY);
+                let (lo, hi) = (aabb.lower(), aabb.upper());
+                [lo[0], lo[1], hi[0], hi[1]]
+            }
         }
     }
 
     /// Local anchor point for a normalized bounding-box position: (0,0) =
     /// top-left, (0.5,0.5) = center, (1,1) = bottom-right. Falls back to the
-    /// local center when no bounds are available (e.g. text).
+    /// local center when no bounds are available (e.g. an empty group).
     fn compute_local_anchor(&self, id: u32, ax: f32, ay: f32) -> (f32, f32) {
         let [min_x, min_y, max_x, max_y] = self.compute_local_bounds(id);
         if min_x > max_x {
@@ -5161,6 +5572,17 @@ impl Engine {
         let ids: Vec<u32> = serde_json::from_str(ids_json).unwrap_or_default();
         self.clipboard.clear();
         self.clipboard_roots.clear();
+        self.clipboard_markers.clear();
+        self.clipboard_text_paths = self.scene.text_paths.clone();
+        let parents = self.parents_of(&ids);
+        let mut lifted: HashSet<u32> = HashSet::new();
+        let mut stack = ids.clone();
+        while let Some(id) = stack.pop() {
+            if let (true, Some(n)) = (lifted.insert(id), self.scene.nodes.get(&id)) {
+                stack.extend(&n.children);
+            }
+        }
+        (self.clipboard_fills, self.clipboard_edges) = self.live_paint_on(&lifted);
         for id in ids {
             if !self.scene.nodes.contains_key(&id) {
                 continue;
@@ -5191,6 +5613,7 @@ impl Engine {
             }
             self.clipboard_roots.push(id);
         }
+        self.refresh_group_bounds(&parents);
         self.clipboard_roots.len() as u32
     }
 
@@ -5221,6 +5644,10 @@ impl Engine {
             if let Some(old_node) = self.node_to_spatial.remove(&id) {
                 self.spatial_index.remove(&old_node);
             }
+            if let Some(m) = self.scene.markers.remove(&id) {
+                self.clipboard_markers.insert(id, m);
+            }
+            self.scene.text_paths.retain(|&text, &mut path| text != id && path != id);
             let children = node.children.clone();
             self.clipboard.insert(id, node);
             for child_id in children {
@@ -5235,9 +5662,11 @@ impl Engine {
     pub fn paste_clipboard(&mut self, dx: f32, dy: f32) -> Vec<u32> {
         let roots = self.clipboard_roots.clone();
         let mut out = Vec::with_capacity(roots.len());
+        let mut all_ids: HashMap<u32, u32> = HashMap::new();
         for root in roots {
             let mut id_map: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
             let new_id = self.clone_from_clipboard(root, &mut id_map);
+            all_ids.extend(&id_map);
             if let Some(node) = self.scene.nodes.get_mut(&new_id) {
                 node.transform.x += dx;
                 node.transform.y += dy;
@@ -5249,11 +5678,41 @@ impl Engine {
             self.update_spatial_index_recursive(new_id);
             // A cut Live Paint group carries its face fills the same way a
             // duplicate does — by signature, remapped onto the clone's new ids.
-            self.clone_live_paint_fills(&id_map, dx, dy);
+            let (fills, edges) = (self.clipboard_fills.clone(), self.clipboard_edges.clone());
+            self.attach_live_paint(fills, edges, &id_map, dx, dy);
             self.mark_dirty(new_id);
             out.push(new_id);
         }
+        for (id, m) in &self.clipboard_markers {
+            if let Some(&copy) = all_ids.get(id) {
+                self.scene.markers.insert(copy, m.clone());
+            }
+        }
+        Self::link_copied_text(&self.clipboard_text_paths, &mut self.scene.text_paths, &all_ids);
         out
+    }
+
+    /// For every text flowing along a path where both were copied, make the
+    /// text's copy flow along the path's copy. A text copied without its path
+    /// comes loose: linked to the original it would sit exactly on top of it.
+    fn link_copied_text(
+        from: &BTreeMap<u32, u32>,
+        into: &mut BTreeMap<u32, u32>,
+        copies: &HashMap<u32, u32>,
+    ) {
+        for (text, path) in from {
+            if let (Some(&t), Some(&p)) = (copies.get(text), copies.get(path)) {
+                into.insert(t, p);
+            }
+        }
+    }
+
+    /// Link text to path across several separate `duplicate_node` calls, which
+    /// each see only their own subtree. `pairs_json` is `[[original, copy], …]`.
+    pub fn relink_copies(&mut self, pairs_json: &str) {
+        let pairs: Vec<(u32, u32)> = serde_json::from_str(pairs_json).unwrap_or_default();
+        let links = self.scene.text_paths.clone();
+        Self::link_copied_text(&links, &mut self.scene.text_paths, &pairs.into_iter().collect());
     }
 
     /// World-space AABB of one face's outline as `[minX, minY, maxX, maxY]`,
@@ -5342,6 +5801,13 @@ impl Engine {
         // subtree clone leaves the copy's faces empty (the user sees only the
         // member strokes). Re-inject the fills under the clone's new ids.
         self.clone_live_paint_fills(&id_map, 20.0, 20.0);
+        for (id, copy) in &id_map {
+            if let Some(m) = self.scene.markers.get(id).cloned() {
+                self.scene.markers.insert(*copy, m);
+            }
+        }
+        let links = self.scene.text_paths.clone();
+        Self::link_copied_text(&links, &mut self.scene.text_paths, &id_map);
         self.mark_dirty(new_id);
         new_id
     }
@@ -5362,38 +5828,83 @@ impl Engine {
         if id_map.is_empty() {
             return;
         }
-        // The old faces (and their signatures) must exist to copy from.
+        let (fills, edges) = self.live_paint_on(&id_map.keys().copied().collect());
+        self.attach_live_paint(fills, edges, id_map, dx, dy);
+    }
+
+    /// The Live Paint that depends on these nodes alone: fills of regions
+    /// bounded only by them, and paint on their own edges.
+    fn live_paint_on(
+        &mut self,
+        ids: &HashSet<u32>,
+    ) -> (Vec<vector_network::PendingFill>, Vec<vector_network::PaintedEdge>) {
+        if self.live_paint_groups.is_empty() {
+            return (Vec::new(), Vec::new());
+        }
+        // The faces (and their signatures) must exist to copy from.
         self.ensure_network_clean();
-        let mut pending: Vec<vector_network::PendingFill> = Vec::new();
-        for face in self.scene.vector_network.faces.values() {
+        let network = &self.scene.vector_network;
+        let mut fills: Vec<vector_network::PendingFill> = Vec::new();
+        for face in network.faces.values() {
             if face.is_outer || face.signature.is_empty() {
                 continue;
             }
-            let color = match &face.fill {
-                Some(c) => c.clone(),
-                None => continue,
-            };
-            // Only carry a fill whose bounding shapes were ALL part of the clone.
-            if !face.signature.iter().all(|n| id_map.contains_key(n)) {
+            let Some(color) = face.fill.clone() else { continue };
+            // Only carry a fill whose bounding shapes are ALL among them.
+            if !face.signature.iter().all(|n| ids.contains(n)) {
                 continue;
             }
-            let mut sig: Vec<u32> = face.signature.iter().map(|n| id_map[n]).collect();
-            sig.sort();
             let n = face.boundary_polygon.len().max(1) as f32;
             let (mut sx, mut sy) = (0.0f32, 0.0f32);
             for p in &face.boundary_polygon {
                 sx += p[0];
                 sy += p[1];
             }
-            pending.push(vector_network::PendingFill {
-                centroid: glam::Vec2::new(sx / n + dx, sy / n + dy),
-                signature: sig,
+            fills.push(vector_network::PendingFill {
+                centroid: glam::Vec2::new(sx / n, sy / n),
+                signature: face.signature.clone(),
                 color,
             });
         }
-        if !pending.is_empty() {
-            self.scene.vector_network.pending_fills.extend(pending);
+        let edges = network
+            .painted_edges
+            .iter()
+            .filter(|e| ids.contains(&e.source_node))
+            .cloned()
+            .collect();
+        (fills, edges)
+    }
+
+    /// Put paint collected by `live_paint_on` onto copies of the same nodes.
+    fn attach_live_paint(
+        &mut self,
+        fills: Vec<vector_network::PendingFill>,
+        edges: Vec<vector_network::PaintedEdge>,
+        id_map: &HashMap<u32, u32>,
+        dx: f32,
+        dy: f32,
+    ) {
+        for mut fill in fills {
+            let Some(mut signature) = fill
+                .signature
+                .iter()
+                .map(|n| id_map.get(n).copied())
+                .collect::<Option<Vec<u32>>>()
+            else {
+                continue;
+            };
+            signature.sort();
+            fill.signature = signature;
+            fill.centroid += glam::Vec2::new(dx, dy);
+            self.scene.vector_network.pending_fills.push(fill);
             self.scene.vector_network.dirty = true;
+        }
+        for mut edge in edges {
+            if let Some(&copy) = id_map.get(&edge.source_node) {
+                edge.source_node = copy;
+                self.scene.vector_network.painted_edges.push(edge);
+                self.scene.vector_network.dirty = true;
+            }
         }
     }
 
@@ -5465,6 +5976,13 @@ impl Engine {
         let ids = self.filter_ancestors_only(&raw_ids);
         if ids.is_empty() { return 0; }
 
+        // Members leave these groups, which then need re-measuring, and any
+        // boolean among them re-evaluating. Flag while they are still attached.
+        let left = self.parents_of(&ids);
+        for &id in &ids {
+            self.mark_enclosing_boolean_groups_dirty(id);
+        }
+
         let group_id = self.alloc_id();
 
         // Determine the common parent of all selected nodes
@@ -5482,7 +6000,13 @@ impl Engine {
             } else {
                 self.scene.root_nodes.clone()
             };
-            let id_set: std::collections::HashSet<u32> = ids.iter().cloned().collect();
+            // With no common parent the group lands at the root, above whatever
+            // the frontmost member was inside of.
+            let id_set: std::collections::HashSet<u32> = if all_same_parent {
+                ids.iter().cloned().collect()
+            } else {
+                ids.iter().map(|&id| self.root_of(id)).collect()
+            };
             let mut max_idx = 0usize;
             for (i, &sib_id) in sibling_list.iter().enumerate() {
                 if id_set.contains(&sib_id) {
@@ -5593,6 +6117,7 @@ impl Engine {
         // Recompute transforms and spatial index for the entire group subtree
         self.update_node_global_transform(group_id);
         self.update_spatial_index_recursive(group_id);
+        self.refresh_group_bounds(&left);
         self.mark_dirty(group_id);
         group_id
     }
@@ -5747,18 +6272,15 @@ impl Engine {
     /// Register encoded image bytes (PNG/JPEG/…), returning an image id.
     /// Content-addressed: identical bytes reuse the same id (dedup).
     pub fn register_image(&mut self, bytes: &[u8], mime: &str) -> u32 {
-        // Cheap content hash for dedup (FNV-1a over the bytes).
-        let mut hash: u64 = 0xcbf29ce484222325;
-        for &b in bytes {
-            hash ^= b as u64;
-            hash = hash.wrapping_mul(0x100000001b3);
+        let same = |d: &ImageData| d.bytes == bytes;
+        if let Some((&id, _)) = self.scene.images.iter().find(|(_, d)| same(d)) {
+            return id;
         }
-        // Reuse an existing image with identical bytes.
-        for (&id, data) in &self.scene.images {
-            if data.bytes.len() == bytes.len() && data.bytes == bytes {
-                let _ = hash;
-                return id;
-            }
+        // Placed earlier and undone: bring it back under the id it had.
+        let archived = self.image_archive.iter().find(|(_, d)| same(d)).map(|(&id, _)| id);
+        if let Some((id, data)) = archived.and_then(|id| self.image_archive.remove_entry(&id)) {
+            self.scene.images.insert(id, data);
+            return id;
         }
         // Images carry their own id space, and it collides across peers for the
         // same reason node ids did — so partition it by site too.
@@ -5766,6 +6288,10 @@ impl Engine {
             .scene
             .images
             .keys()
+            // An undone image keeps its id. Reissuing it made the next picture
+            // placed after an undo show the undone one, which the renderer
+            // still had decoded under that number.
+            .chain(self.image_archive.keys())
             .filter(|k| site_of(**k) == self.site_id)
             .map(|k| counter_of(*k))
             .max()
@@ -6084,12 +6610,31 @@ impl History {
         }
     }
 
-    pub fn push_state(&mut self, data: Vec<u8>) {
+    /// Record the state an edit is about to change. Returns false when it equals
+    /// the state already on top — the previous edit turned out to change
+    /// nothing — in which case that entry stands for both. Otherwise pressing
+    /// "bring to front" on the frontmost shape would spend one of the 50 steps
+    /// each time and buy a ⌘Z that does nothing.
+    pub fn push_state(&mut self, data: Vec<u8>) -> bool {
+        self.redo_stack.clear();
+        if self.undo_stack.last() == Some(&data) {
+            return false;
+        }
         self.undo_stack.push(data);
         if self.undo_stack.len() > self.max_size {
             self.undo_stack.remove(0);
         }
-        self.redo_stack.clear();
+        true
+    }
+
+    /// Drop a top entry identical to the current state, so the undo that
+    /// follows visibly does something. Returns how many were dropped.
+    pub fn drop_unchanged(&mut self, current_state: &[u8]) -> usize {
+        let before = self.undo_stack.len();
+        while self.undo_stack.last().is_some_and(|s| s == current_state) {
+            self.undo_stack.pop();
+        }
+        before - self.undo_stack.len()
     }
 
     pub fn undo(&mut self, current_state: Vec<u8>) -> Option<Vec<u8>> {
@@ -7118,11 +7663,44 @@ impl Engine {
                 _ => None,
             })
             .collect();
-        let before = self.scene.fonts.len();
-        self.scene
-            .fonts
-            .retain(|f| used.contains(&(f.family.clone(), f.weight, f.italic)));
-        (before - self.scene.fonts.len()) as u32
+        let (kept, unused): (Vec<FontFace>, Vec<FontFace>) = std::mem::take(&mut self.scene.fonts)
+            .into_iter()
+            .partition(|f| used.contains(&(f.family.clone(), f.weight, f.italic)));
+        self.scene.fonts = kept;
+        let pruned = unused.len() as u32;
+        self.font_archive.extend(unused);
+        pruned
+    }
+
+    /// Drop images nothing in the document shows any more, so a saved file does
+    /// not keep every picture that was ever placed in it. Undo can still bring
+    /// one back: the bytes move to the session's archive.
+    pub fn prune_unused_images(&mut self) -> u32 {
+        let network = &self.scene.vector_network;
+        let nodes = || self.scene.nodes.values().chain(self.clipboard.values());
+        let shown = nodes().filter_map(|n| match &n.geometry {
+            Geometry::Image { image_id, .. } => Some(*image_id),
+            _ => None,
+        });
+        let tiled = nodes()
+            .flat_map(|n| {
+                n.style.fills.iter().chain(n.style.strokes.iter().filter_map(|s| s.paint.as_ref()))
+            })
+            .chain(network.faces.values().filter_map(|f| f.fill.as_ref()))
+            .chain(network.pending_fills.iter().chain(&self.clipboard_fills).map(|f| &f.color))
+            .filter_map(|paint| match paint {
+                Paint::Pattern(p) => Some(p.image_id),
+                _ => None,
+            });
+        let used: HashSet<u32> = shown.chain(tiled).collect();
+        let unused: Vec<u32> =
+            self.scene.images.keys().copied().filter(|id| !used.contains(id)).collect();
+        for id in &unused {
+            if let Some(image) = self.scene.images.remove(id) {
+                self.image_archive.insert(*id, image);
+            }
+        }
+        unused.len() as u32
     }
 }
 
@@ -7140,6 +7718,8 @@ impl Engine {
     /// derived index from it.
     fn adopt_loaded_scene(&mut self, scene: Scene) {
         self.scene = scene;
+        self.image_archive.clear();
+        self.font_archive.clear();
         // Opening a document: resume this site's counter from what THIS
         // document contains, rather than inheriting a counter from
         // whatever was open before.
@@ -7430,6 +8010,7 @@ impl Engine {
             let Ok(id) = k.parse::<u32>() else { continue };
             let get = |end: &str| v.get(end).and_then(|x| x.as_str()).map(&code).unwrap_or(0);
             self.scene.markers.insert(id, NodeMarkers { start: get("start"), end: get("end") });
+            self.note_spill(id);
         }
     }
 
@@ -11907,5 +12488,350 @@ mod tests {
         }
         assert_eq!(fills_by_node.get(&r), Some(&0), "the surface member's fill is the face's job");
         assert_eq!(fills_by_node.get(&t), Some(&1), "the text still paints itself");
+    }
+
+    fn bounds(e: &Engine, id: u32) -> Vec<f32> {
+        e.get_node_bounds(id)
+    }
+
+    #[test]
+    fn a_group_is_remeasured_when_a_child_leaves_it() {
+        let build = || {
+            let mut e = Engine::new();
+            let a = e.add_rect(0.0, 0.0, 10.0, 10.0);
+            let b = e.add_rect(100.0, 100.0, 10.0, 10.0);
+            let inner = e.group_nodes(&format!("[{a},{b}]"));
+            let c = e.add_rect(0.0, 0.0, 5.0, 5.0);
+            let outer = e.group_nodes(&format!("[{inner},{c}]"));
+            (e, b, inner, outer)
+        };
+        let small = vec![0.0, 0.0, 10.0, 10.0];
+        let (mut e, b, inner, outer) = build();
+        e.remove_node(b);
+        assert_eq!((bounds(&e, inner), bounds(&e, outer)), (small.clone(), small.clone()));
+        let (mut e, b, inner, outer) = build();
+        e.cut_nodes(&format!("[{b}]"));
+        assert_eq!((bounds(&e, inner), bounds(&e, outer)), (small.clone(), small.clone()));
+        let (mut e, b, inner, outer) = build();
+        let d = e.add_rect(500.0, 0.0, 10.0, 10.0);
+        e.group_nodes(&format!("[{b},{d}]"));
+        assert_eq!((bounds(&e, inner), bounds(&e, outer)), (small.clone(), small));
+    }
+
+    #[test]
+    fn grouping_across_parents_lands_above_the_frontmost_member() {
+        let mut e = Engine::new();
+        let a = e.add_rect(0.0, 0.0, 10.0, 10.0);
+        let b = e.add_rect(0.0, 0.0, 10.0, 10.0);
+        let g1 = e.group_nodes(&format!("[{a},{b}]"));
+        let c = e.add_rect(0.0, 0.0, 10.0, 10.0);
+        let d = e.add_rect(0.0, 0.0, 10.0, 10.0);
+        let g2 = e.group_nodes(&format!("[{c},{d}]"));
+        let top = e.add_rect(0.0, 0.0, 10.0, 10.0);
+        let g3 = e.group_nodes(&format!("[{b},{d}]"));
+        assert_eq!(e.get_root_nodes(), vec![g1, g2, g3, top]);
+    }
+
+    #[test]
+    fn turning_a_lopsided_group_and_back_leaves_it_where_it_was() {
+        let mut e = Engine::new();
+        let a = e.add_rect(0.0, 0.0, 100.0, 10.0);
+        let b = e.add_rect(0.0, 0.0, 10.0, 60.0);
+        let g = e.group_nodes(&format!("[{a},{b}]"));
+        let before = bounds(&e, g);
+        for _ in 0..4 {
+            e.set_node_rotation(g, 30.0);
+            e.set_node_rotation(g, 0.0);
+        }
+        for (x, y) in before.iter().zip(bounds(&e, g)) {
+            assert!((x - y).abs() < 0.01, "drifted from {before:?} to {:?}", bounds(&e, g));
+        }
+    }
+
+    #[test]
+    fn a_curved_path_turns_about_its_visible_centre() {
+        let mut e = Engine::new();
+        let p = e.add_path(
+            r#"[{"points":[{"x":0,"y":0,"cp1":[0,0],"cp2":[0,-100]},{"x":100,"y":0,"cp1":[100,-100],"cp2":[100,0]}],"closed":false}]"#,
+        );
+        let before = bounds(&e, p);
+        e.set_node_rotation(p, 180.0);
+        for (x, y) in before.iter().zip(bounds(&e, p)) {
+            assert!((x - y).abs() < 0.01, "{before:?} vs {:?}", bounds(&e, p));
+        }
+    }
+
+    #[test]
+    fn copies_keep_arrowheads_and_text_on_path_and_deletion_drops_them() {
+        let mut e = Engine::new();
+        let line = r#"[{"points":[{"x":0,"y":0,"cp1":[0,0],"cp2":[0,0]},{"x":90,"y":0,"cp1":[90,0],"cp2":[90,0]}],"closed":false}]"#;
+        let path = e.add_path(line);
+        let text = e.add_text(0.0, 0.0, "hi", 12.0);
+        e.set_markers_json(format!(r#"{{"{path}":{{"end":"arrow"}}}}"#));
+        e.set_text_paths_json(format!(r#"{{"{text}":{path}}}"#));
+        let g = e.group_nodes(&format!("[{path},{text}]"));
+
+        let copy = e.duplicate_node(g);
+        let kids = e.get_node_children(copy);
+        assert_eq!(e.scene.markers.get(&kids[0]), e.scene.markers.get(&path));
+        assert_eq!(e.scene.text_paths.get(&kids[1]), Some(&kids[0]));
+
+        // Copied one at a time, the way a multi-selection is.
+        let (p2, t2) = (e.duplicate_node(path), e.duplicate_node(text));
+        assert_eq!(e.scene.text_paths.get(&t2), None);
+        e.relink_copies(&format!("[[{path},{p2}],[{text},{t2}]]"));
+        assert_eq!(e.scene.text_paths.get(&t2), Some(&p2));
+
+        // Cut takes the entries with it, and paste brings them back.
+        e.cut_nodes(&format!("[{path},{text}]"));
+        assert!(!e.scene.markers.contains_key(&path) && !e.scene.text_paths.contains_key(&text));
+        let pasted = e.paste_clipboard(0.0, 0.0);
+        assert!(e.scene.markers.contains_key(&pasted[0]));
+        assert_eq!(e.scene.text_paths.get(&pasted[1]), Some(&pasted[0]));
+
+        e.remove_nodes(&format!("[{},{}]", pasted[0], pasted[1]));
+        assert!(!e.scene.markers.contains_key(&pasted[0]));
+        assert!(!e.scene.text_paths.contains_key(&pasted[1]));
+    }
+
+    #[test]
+    fn live_paint_survives_duplicate_and_cut_paste() {
+        let build = || {
+            let mut e = Engine::new();
+            let a = e.add_rect(0.0, 0.0, 100.0, 100.0);
+            let g = e.group_nodes(&format!("[{a}]"));
+            e.set_node_live_paint(g, true);
+            e.set_live_paint_group(g);
+            let face = e.query_face_at(50.0, 50.0);
+            assert!(face >= 0);
+            e.set_face_fill(face as u32, 1.0, 0.0, 0.0, 1.0);
+            let edge = e.query_edge_at(50.0, 0.0, 5.0);
+            assert!(edge >= 0);
+            e.set_edge_paint(edge as u32, 0.0, 1.0, 0.0, 1.0, 3.0);
+            (e, g)
+        };
+        let check = |e: &mut Engine, x: f32, y: f32, edges: usize, what: &str| {
+            let face = e.query_face_at(x, y);
+            assert!(face >= 0 && !e.get_face_paint(face as u32).is_empty(), "{what}: fill lost");
+            let painted: serde_json::Value = serde_json::from_str(&e.get_painted_edges()).unwrap();
+            assert_eq!(painted.as_array().unwrap().len(), edges, "{what}: edge paint");
+        };
+        let (mut e, g) = build();
+        let copy = e.duplicate_node(g);
+        e.move_node(copy, 480.0, 480.0);
+        check(&mut e, 550.0, 550.0, 2, "duplicate");
+        let (mut e, g) = build();
+        e.cut_nodes(&format!("[{g}]"));
+        e.query_face_at(50.0, 50.0); // anything that rebuilds the network
+        e.paste_clipboard(500.0, 500.0);
+        check(&mut e, 550.0, 550.0, 1, "cut and paste");
+    }
+
+    #[test]
+    fn history_snapshots_name_images_and_fonts_instead_of_carrying_them() {
+        let mut e = Engine::new();
+        let photo = vec![7u8; 100_000];
+        let empty = e.serialize_history();
+        let id = e.register_image(&photo, "image/png");
+        e.add_image(0.0, 0.0, 10.0, 10.0, id);
+        e.embed_font("Inter".into(), 400, false, vec![9u8; 50_000], "".into());
+        let placed = e.serialize_history();
+        assert!(placed.len() < 2_000, "{} bytes", placed.len());
+
+        // Undo past both, then redo: the bytes come back.
+        assert!(e.deserialize_scene(&empty));
+        assert!(e.get_image_bytes(id).is_empty() && e.embedded_font_count() == 0);
+        // The undone id is not handed to a different picture...
+        assert_ne!(e.register_image(&[1, 2, 3], "image/png"), id);
+        assert!(e.deserialize_scene(&placed));
+        assert_eq!(e.get_image_bytes(id), photo);
+        assert_eq!(e.embedded_font_bytes(0).len(), 50_000);
+        // ...but the same picture gets it back.
+        assert!(e.deserialize_scene(&empty));
+        assert_eq!(e.register_image(&photo, "image/png"), id);
+        // A full snapshot still stands on its own.
+        let mut other = Engine::new();
+        assert!(other.deserialize_scene(&e.serialize_scene()));
+        assert_eq!(other.get_image_bytes(id), photo);
+    }
+
+    #[test]
+    fn edits_that_change_nothing_do_not_pile_up_in_history() {
+        let mut h = History::new(3);
+        assert!(h.push_state(vec![1]));
+        assert!(!h.push_state(vec![1]));
+        assert!(h.push_state(vec![2]));
+        assert_eq!(h.undo_len(), 2);
+        assert_eq!(h.drop_unchanged(&[2]), 1);
+        assert_eq!(h.undo(vec![2]), Some(vec![1]));
+    }
+
+    #[test]
+    fn a_deleted_image_leaves_the_file_but_not_undo() {
+        let mut e = Engine::new();
+        let id = e.register_image(&[7u8; 1000], "image/png");
+        let node = e.add_image(0.0, 0.0, 10.0, 10.0, id);
+        assert_eq!(e.prune_unused_images(), 0);
+        let before = e.serialize_history();
+        e.cut_nodes(&format!("[{node}]"));
+        assert_eq!(e.prune_unused_images(), 0, "the clipboard still needs it");
+        e.cut_nodes("[]");
+        assert_eq!(e.prune_unused_images(), 1);
+        assert!(e.get_image_bytes(id).is_empty());
+        assert!(e.deserialize_scene(&before));
+        assert_eq!(e.get_image_bytes(id).len(), 1000);
+    }
+
+    #[test]
+    fn a_straight_line_can_be_clicked() {
+        let mut e = Engine::new();
+        let line = |y: f32| format!(r#"[{{"points":[{{"x":0,"y":{y},"cp1":[0,{y}],"cp2":[0,{y}]}},{{"x":100,"y":{y},"cp1":[100,{y}],"cp2":[100,{y}]}}],"closed":false}}]"#);
+        let id = e.add_path(&line(0.0));
+        assert_eq!(e.hit_test(50.0, 0.0), Some(id));
+        assert_eq!(e.hit_test(50.0, 3.0), Some(id), "inside the pick tolerance");
+        assert_eq!(e.hit_test(50.0, 5.0), None);
+        // The tolerance is a screen distance.
+        e.set_hit_zoom(10.0);
+        assert_eq!(e.hit_test(50.0, 3.0), None);
+        e.set_hit_zoom(0.1);
+        assert_eq!(e.hit_test(50.0, 30.0), Some(id));
+    }
+
+    fn stroke(e: &mut Engine, id: u32, width: f32, align: StrokeAlignment) {
+        let node = e.scene.nodes.get_mut(&id).unwrap();
+        node.style.strokes = vec![Stroke {
+            paint: Some(Paint::Solid(Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 })),
+            width,
+            cap: 0,
+            join: 0,
+            dash_array: vec![],
+            dash_offset: 0.0,
+            miter_limit: 4.0,
+            alignment: align,
+        }];
+        e.mark_dirty(id);
+    }
+
+    #[test]
+    fn the_outside_half_of_a_thick_border_is_clickable() {
+        let mut e = Engine::new();
+        let r = e.add_rect(0.0, 0.0, 100.0, 100.0);
+        let o = e.add_ellipse(300.0, 50.0, 50.0, 50.0);
+        assert_eq!(e.hit_test(-6.0, 50.0), None);
+        for id in [r, o] {
+            stroke(&mut e, id, 20.0, StrokeAlignment::Center);
+        }
+        assert_eq!(e.hit_test(-6.0, 50.0), Some(r));
+        assert_eq!(e.hit_test(-14.0, 50.0), None);
+        assert_eq!(e.hit_test(358.0, 50.0), Some(o));
+        stroke(&mut e, r, 20.0, StrokeAlignment::Outer);
+        assert_eq!(e.hit_test(-14.0, 50.0), Some(r));
+        stroke(&mut e, r, 20.0, StrokeAlignment::Inner);
+        assert_eq!(e.hit_test(-6.0, 50.0), None);
+    }
+
+    #[test]
+    fn culling_goes_by_paint_and_marquee_by_geometry() {
+        let mut e = Engine::new();
+        let r = e.add_rect(0.0, 0.0, 100.0, 100.0);
+        let far = e.add_rect(500.0, 0.0, 10.0, 10.0);
+        let view = (105.0, 0.0, 200.0, 100.0);
+        assert!(e.get_painted_nodes(view.0, view.1, view.2, view.3).is_empty());
+        stroke(&mut e, r, 20.0, StrokeAlignment::Center);
+        assert_eq!(e.get_painted_nodes(view.0, view.1, view.2, view.3), vec![r]);
+        assert!(e.get_visible_nodes(view.0, view.1, view.2, view.3).is_empty());
+
+        // A shadow on another node, thrown far left, reaches the same view.
+        e.set_node_effects(far, r#"[{"DropShadow":{"dx":-350,"dy":0,"blur":2,"color":{"r":0,"g":0,"b":0,"a":1}}}]"#);
+        assert!(e.get_painted_nodes(view.0, view.1, view.2, view.3).contains(&far));
+        // One long shadow must not drag unrelated nodes into view.
+        let other = e.add_rect(400.0, 0.0, 10.0, 10.0);
+        assert!(!e.get_painted_nodes(view.0, view.1, view.2, view.3).contains(&other));
+
+        // It survives a reload, and a group reports all of its members' paint.
+        let g = e.group_nodes(&format!("[{r},{other}]"));
+        let snap = e.serialize_scene();
+        assert!(e.deserialize_scene(&snap));
+        assert!(e.get_painted_nodes(view.0, view.1, view.2, view.3).contains(&r));
+        let b = e.get_paint_bounds(g as u32);
+        assert!(b[0] <= -10.0 && b[2] >= 410.0, "{b:?}");
+    }
+
+    #[test]
+    fn text_on_a_path_is_culled_by_the_path() {
+        let mut e = Engine::new();
+        let path = e.add_rect(0.0, 0.0, 1000.0, 1000.0);
+        let text = e.add_text(500.0, 500.0, "hi", 20.0);
+        assert!(!e.get_painted_nodes(0.0, 0.0, 50.0, 50.0).contains(&text));
+        e.set_text_paths_json(format!(r#"{{"{text}":{path}}}"#));
+        assert!(e.get_painted_nodes(0.0, 0.0, 50.0, 50.0).contains(&text));
+    }
+
+    #[test]
+    fn a_batch_leaves_the_same_bounds_as_the_edits_one_by_one() {
+        let build = |batch: bool| {
+            let mut e = Engine::new();
+            let ids: Vec<u32> = (0..6).map(|i| e.add_rect(i as f32 * 20.0, 0.0, 10.0, 10.0)).collect();
+            let inner = e.group_nodes(&format!("[{},{}]", ids[0], ids[1]));
+            let outer = e.group_nodes(&format!("[{inner},{},{}]", ids[2], ids[3]));
+            if batch {
+                e.begin_batch();
+                e.begin_batch();
+            }
+            for (i, &id) in ids.iter().enumerate() {
+                e.move_node(id, i as f32 * 7.0, -3.0);
+                e.resize_node(id, 15.0, 30.0);
+                e.set_node_rotation(id, 20.0);
+            }
+            if batch {
+                e.end_batch();
+                e.end_batch();
+            }
+            (e.get_node_bounds(inner as u32), e.get_node_bounds(outer as u32))
+        };
+        assert_eq!(build(true), build(false));
+    }
+
+    #[test]
+    fn resizing_a_flat_group_leaves_the_flat_axis_alone() {
+        let mut e = Engine::new();
+        let line = r#"[{"points":[{"x":0,"y":0,"cp1":[0,0],"cp2":[0,0]},{"x":50,"y":0,"cp1":[50,0],"cp2":[50,0]}],"closed":false}]"#;
+        let (a, b) = (e.add_path(line), e.add_path(line));
+        e.move_node(b, 50.0, 0.0);
+        let g = e.group_nodes(&format!("[{a},{b}]"));
+        e.resize_node(g, 200.0, 0.0);
+        let t: serde_json::Value = serde_json::from_str(&e.get_node_transform_components(g)).unwrap();
+        assert!((t["scale_x"].as_f64().unwrap() - 2.0).abs() < 1e-4);
+        assert!((t["scale_y"].as_f64().unwrap() - 1.0).abs() < 1e-4);
+        assert_eq!(e.get_node_bounds(g), vec![0.0, 0.0, 200.0, 0.0]);
+    }
+
+    #[test]
+    fn moving_a_boolean_group_keeps_its_outline() {
+        let mut e = Engine::new();
+        let a = e.add_rect(0.0, 0.0, 10.0, 10.0);
+        let b = e.add_rect(5.0, 0.0, 10.0, 10.0);
+        let g = e.group_nodes(&format!("[{a},{b}]"));
+        e.set_boolean_op(g, 0);
+        assert_eq!(e.take_dirty_boolean_groups(), format!("[{g}]"));
+        e.move_node(g, 5.0, 5.0);
+        e.move_nodes(&format!(r#"[{{"id":{g},"dx":1,"dy":1}}]"#));
+        e.set_node_rotation(g, 30.0);
+        assert_eq!(e.take_dirty_boolean_groups(), "[]");
+        // An operand moving is another matter, and a move must not hide it.
+        e.move_node(a, 1.0, 0.0);
+        e.move_node(g, 5.0, 5.0);
+        assert_eq!(e.take_dirty_boolean_groups(), format!("[{g}]"));
+    }
+
+    #[test]
+    fn a_group_cannot_be_converted_to_a_path() {
+        let mut e = Engine::new();
+        let a = e.add_rect(0.0, 0.0, 10.0, 10.0);
+        let b = e.add_rect(20.0, 0.0, 10.0, 10.0);
+        let g = e.group_nodes(&format!("[{a},{b}]")) as u32;
+        assert!(!e.convert_to_path(g));
+        assert_eq!(e.get_node_type(g), Some(3));
+        assert_eq!(e.get_node_bounds(g), vec![0.0, 0.0, 30.0, 10.0]);
     }
 }

@@ -25,6 +25,7 @@ import {
     iconType,
     iconUnlock,
 } from './icons';
+import { reportLoadFailure } from './load_status';
 import { MeshEditController } from './mesh_edit';
 import { createMeshForNode, geometryBBox } from './mesh_fit';
 import { cloneMesh, meanColor, meshContentHash } from './mesh_geom';
@@ -32,8 +33,13 @@ import { withPanelFocusPreserved } from './panel_focus';
 import type { CssDecl } from './svg_css';
 import { matchedCssStyles, parseSvgStylesheet } from './svg_css';
 import type { FilledFace, LivePaintRenderData, SVGExportInput } from './svg_export';
-import { BLEND_MODE_MAP, buildSVGFromData, CANVAS_BACKGROUND_ROLE } from './svg_export';
-import type { GradientGeo, SVGGradientData, SVGSubpath } from './svg_utils';
+import {
+    BLEND_MODE_MAP,
+    buildSVGFromData,
+    CANVAS_BACKGROUND_ROLE,
+    PAINT_STACK_ROLE,
+} from './svg_export';
+import type { GradientGeo, SVGGradientData, SVGPathPoint, SVGSubpath } from './svg_utils';
 import {
     composeMatrices,
     escapeHtml,
@@ -48,6 +54,7 @@ import {
     resolveGradientColor,
     rgbToHex,
     scaleMatrix,
+    tokenizeSVGNumbers,
     transformPoint,
     translateMatrix,
 } from './svg_utils';
@@ -66,6 +73,23 @@ import type {
 } from './types';
 import { isGradient, isMeshGradient, isPattern, StrokeAlignment } from './types';
 import type { WasmScene } from './wasm_scene';
+
+/**
+ * Remove everything in an imported SVG that could run code. The import attaches
+ * parts of the file to the page to measure them, and an `onload` there would run
+ * as the editor.
+ */
+function stripActiveContent(doc: Document): void {
+    for (const el of Array.from(doc.querySelectorAll('*'))) {
+        if (['script', 'foreignobject'].includes(el.localName.toLowerCase())) {
+            el.remove();
+            continue;
+        }
+        for (const { name, value } of Array.from(el.attributes)) {
+            if (/^on/i.test(name) || /^\s*javascript:/i.test(value)) el.removeAttribute(name);
+        }
+    }
+}
 
 /** Element tags a <clipPath> may legally contain (basic shapes, text, use).
  *  image/switch/symbol/etc. are invalid clip children and are ignored. */
@@ -137,6 +161,8 @@ export class UIEngine {
     /** Tracks whether we've already taken a history snapshot for the current
      *  property-editing gesture (e.g. a color picker drag). */
     private _propertyEditSnapshotTaken: boolean = false;
+    /** The typography field handling a keystroke right now, if any. */
+    private _typingIn: HTMLElement | null = null;
     /** W/H proportion constraint (the link button between W and H). */
     private aspectLocked: boolean = false;
     /** Reference point (normalized bbox anchor) that numeric rotate/scale pivot
@@ -402,10 +428,10 @@ export class UIEngine {
                     input === this.textLineHeight ||
                     input === this.textLetterSpacing
                 ) {
-                    this.updateTextPropertiesNoHistory();
+                    this.updateTextPropertiesNoHistory(input);
                 } else if (input === this.opacityInput) {
                     this._currentStyleJson = this.buildCurrentStyleJson();
-                    this.updateSelectedPropertiesNoHistory();
+                    this.updateSelectedPropertiesNoHistory(input);
                 } else {
                     this.updateTransform(false);
                 }
@@ -799,6 +825,12 @@ export class UIEngine {
         });
 
         // Style properties — coalesced undo: one snapshot per gesture
+        // Typing a value and then the original one fires no 'change', so leaving
+        // the field ends the edit too. Otherwise the next one — perhaps to
+        // another object — would have no snapshot of its own.
+        const endPropertyEdit = () => {
+            this._propertyEditSnapshotTaken = false;
+        };
         const styleInputs = [this.opacityInput, this.blendMode];
         for (const el of styleInputs) {
             if (el) {
@@ -810,7 +842,7 @@ export class UIEngine {
                         this._propertyEditSnapshotTaken = true;
                     }
                     this._currentStyleJson = this.buildCurrentStyleJson();
-                    this.updateSelectedPropertiesNoHistory();
+                    this.updateSelectedPropertiesNoHistory(el);
                 });
                 // 'change' fires at the end of a gesture (mouse-up on slider, blur, etc.).
                 // If no 'input' preceded it (e.g. dropdown change), take the snapshot here.
@@ -820,9 +852,12 @@ export class UIEngine {
                     }
                     this._propertyEditSnapshotTaken = false;
                     this._currentStyleJson = this.buildCurrentStyleJson();
-                    this.updateSelectedPropertiesNoHistory();
+                    this.updateSelectedPropertiesNoHistory(el);
+                    // Left blank: show what the value still is.
+                    if (el.value.trim() === '') this.syncWithSelection({ interactive: true });
                     this.scene.autosave?.trigger();
                 });
+                el.addEventListener('blur', endPropertyEdit);
             }
         }
 
@@ -845,6 +880,7 @@ export class UIEngine {
                 this.applyCornerRadiusToSelection();
                 this.scene.autosave?.trigger();
             });
+            this.cornerRadius.addEventListener('blur', endPropertyEdit);
         }
 
         // Typography properties
@@ -865,16 +901,24 @@ export class UIEngine {
                         this.scene.saveMoveHistory();
                         this._propertyEditSnapshotTaken = true;
                     }
-                    this.updateTextPropertiesNoHistory();
+                    // Mid-typing the field is the user's: writing the applied
+                    // value back would fight them.
+                    this._typingIn = el;
+                    try {
+                        this.updateTextPropertiesNoHistory(el);
+                    } finally {
+                        this._typingIn = null;
+                    }
                 });
                 el.addEventListener('change', () => {
                     if (!this._propertyEditSnapshotTaken) {
                         this.scene.saveMoveHistory();
                     }
                     this._propertyEditSnapshotTaken = false;
-                    this.updateTextPropertiesNoHistory();
+                    this.updateTextPropertiesNoHistory(el);
                     this.scene.autosave?.trigger();
                 });
+                el.addEventListener('blur', endPropertyEdit);
             }
         }
 
@@ -1071,6 +1115,13 @@ export class UIEngine {
         this.scene.renderer?.requestRender();
     }
 
+    private _artboardColorGesture = false;
+    private endArtboardColorEdit() {
+        if (!this._artboardColorGesture) return;
+        this._artboardColorGesture = false;
+        this.scene.endGesture();
+    }
+
     /** Wire the artboard properties panel inputs (once, from bindEvents). */
     private bindArtboardPanel() {
         const selectedId = () => this.scene.renderer?.selectedArtboardId ?? null;
@@ -1085,9 +1136,18 @@ export class UIEngine {
             const ab = current();
             if (ab) this.scene.setArtboardName(ab.id, (e.target as HTMLInputElement).value);
         });
-        document.getElementById('ab-bg')?.addEventListener('input', (e) => {
+        // The native picker reports every color the pointer crosses as 'input'
+        // and the one settled on as 'change': one gesture, one undo step.
+        const abBackground = document.getElementById('ab-bg');
+        abBackground?.addEventListener('change', () => this.endArtboardColorEdit());
+        abBackground?.addEventListener('blur', () => this.endArtboardColorEdit());
+        abBackground?.addEventListener('input', (e) => {
             const ab = current();
             if (!ab) return;
+            if (!this.scene.inGesture) {
+                this.scene.beginGesture();
+                this._artboardColorGesture = true;
+            }
             const c = hexToRgb((e.target as HTMLInputElement).value);
             this.scene.setArtboardBackground(ab.id, c.r, c.g, c.b, 1);
             (document.getElementById('ab-transparent') as HTMLInputElement).checked = false;
@@ -1301,7 +1361,11 @@ export class UIEngine {
             const file = input.files?.[0];
             if (!file) return;
             const reader = new FileReader();
-            reader.onload = () => this.parseSVG(reader.result as string);
+            reader.onload = () =>
+                this.parseSVG(reader.result as string).catch((e) => {
+                    console.error('[ui] SVG import failed:', e);
+                    reportLoadFailure(`“${file.name}” could not be imported.\n\n(${e.message})`);
+                });
             reader.readAsText(file);
         };
         input.click();
@@ -1522,26 +1586,24 @@ export class UIEngine {
 
     /** Get the current fill color from the UI as {r, g, b, a} in 0-1 range. */
 
-    updateActiveFillColor(hex: string) {
+    /** `live` while a color is being dragged, as in applyPaintEdit. */
+    updateActiveFillColor(hex: string, live = false) {
         const c = hexToRgb(hex);
         const selection = this.scene.engine!.get_selection();
         if (selection.length > 0) {
-            const node = this.scene.getNode(selection[0]);
-            if (node) {
-                const newFills = node.style.fills ? [...node.style.fills] : [];
-                if (newFills.length === 0) newFills.push(c);
-                else if (isMeshGradient(newFills[0])) {
-                    // Recolor the mesh uniformly — never silently destroy the
-                    // grid the user built by swapping it for a solid.
-                    const m = cloneMesh(newFills[0]);
-                    for (const v of m.vertices) v.color = { ...c };
-                    newFills[0] = m;
-                } else if (!isGradient(newFills[0])) newFills[0] = c;
-                else if ((newFills[0] as Gradient).stops.length > 0)
-                    (newFills[0] as Gradient).stops[0].color = c;
-                this.updateNodeStyle(node, { fills: newFills });
-                this.recordPaintDefault('fills', newFills);
-            }
+            this.applyPaintEdit(
+                'fills',
+                (fills) => {
+                    if (fills.length === 0) fills.push(c);
+                    else if (isMeshGradient(fills[0])) {
+                        // Recolor the mesh uniformly — never silently destroy the
+                        // grid the user built by swapping it for a solid.
+                        for (const v of fills[0].vertices) v.color = { ...c };
+                    } else if (!isGradient(fills[0])) fills[0] = c;
+                    else if (fills[0].stops.length > 0) fills[0].stops[0].color = c;
+                },
+                live,
+            );
         } else {
             // Update default style if nothing selected
             try {
@@ -1567,31 +1629,19 @@ export class UIEngine {
         return { r: 0, g: 0, b: 0, a: 1 };
     }
 
-    updateActiveStrokeColor(hex: string) {
+    updateActiveStrokeColor(hex: string, live = false) {
         const c = hexToRgb(hex);
         const selection = this.scene.engine!.get_selection();
         if (selection.length > 0) {
-            const node = this.scene.getNode(selection[0]);
-            if (node) {
-                const newStrokes = node.style.strokes ? [...node.style.strokes] : [];
-                if (newStrokes.length === 0)
-                    newStrokes.push({
-                        paint: c,
-                        width: 1,
-                        cap: 0,
-                        join: 0,
-                        dash_array: [],
-                        dash_offset: 0,
-                        miter_limit: 4,
-                        alignment: StrokeAlignment.Center,
-                    });
-                else if (newStrokes[0].paint && !isGradient(newStrokes[0].paint))
-                    newStrokes[0].paint = c;
-                else if ((newStrokes[0].paint as Gradient).stops.length > 0)
-                    (newStrokes[0].paint as Gradient).stops[0].color = c;
-                this.updateNodeStyle(node, { strokes: newStrokes });
-                this.recordPaintDefault('strokes', newStrokes);
-            }
+            this.applyPaintEdit(
+                'strokes',
+                (strokes) => {
+                    if (strokes.length === 0) strokes.push(this.makeDefaultStroke(c));
+                    else if (!isGradient(strokes[0].paint)) strokes[0].paint = c;
+                    else if (strokes[0].paint.stops.length > 0) strokes[0].paint.stops[0].color = c;
+                },
+                live,
+            );
         } else {
             try {
                 const s = JSON.parse(this._currentStyleJson || '{}');
@@ -1683,8 +1733,8 @@ export class UIEngine {
 
     /** Apply style changes to selected nodes WITHOUT pushing undo history.
      *  Used for live preview during drag-editing (color picker, sliders). */
-    updateSelectedPropertiesNoHistory() {
-        this.applyStylePanelToSelection(false);
+    updateSelectedPropertiesNoHistory(field?: HTMLElement) {
+        this.applyStylePanelToSelection(false, field);
     }
 
     /** Apply the Opacity + Blend panel widgets.
@@ -1694,18 +1744,25 @@ export class UIEngine {
      *  clobber each shape's paint). Editing an existing object must NOT leak
      *  into the new-shape default, or newly drawn objects would inherit this
      *  object's opacity/blend ("picks up the appearance of the last one").
-     *  With no selection the panel is editing that default, so record it. */
-    private applyStylePanelToSelection(withHistory: boolean) {
-        const opacity = (parseFloat(this.opacityInput?.value) || 100) / 100;
-        const blend_mode = this.blendMode ? parseInt(this.blendMode.value, 10) || 0 : 0;
+     *  With no selection the panel is editing that default, so record it.
+     *  Only `field` is written when given: the other shows the first object's
+     *  value, which the rest of a selection need not share. */
+    private applyStylePanelToSelection(withHistory: boolean, field?: HTMLElement) {
+        const edit: { opacity?: number; blend_mode?: number } = {};
+        const percent = parseFloat(this.opacityInput?.value);
+        if (field !== this.blendMode && Number.isFinite(percent)) {
+            edit.opacity = Math.max(0, Math.min(100, percent)) / 100;
+        }
+        if (field !== this.opacityInput && this.blendMode) {
+            edit.blend_mode = parseInt(this.blendMode.value, 10) || 0;
+        }
 
         const selection = this.scene.engine!.get_selection();
         if (selection.length === 0) {
             // Editing the default for the next shape (nothing selected).
             try {
                 const s = JSON.parse(this._currentStyleJson || '{}');
-                s.opacity = opacity;
-                s.blend_mode = blend_mode;
+                Object.assign(s, edit);
                 this._currentStyleJson = JSON.stringify(s);
             } catch {}
             return;
@@ -1714,7 +1771,7 @@ export class UIEngine {
             for (const id of selection) {
                 const node = this.scene.getNode(id);
                 if (!node) continue;
-                const newStyle = { ...node.style, opacity, blend_mode };
+                const newStyle = { ...node.style, ...edit };
                 const json = JSON.stringify(newStyle);
                 if (withHistory) this.scene.setNodeStyle(id, json);
                 else this.scene.setNodeStyleNoHistory(id, json);
@@ -1871,7 +1928,7 @@ export class UIEngine {
             if (b && b.length >= 4) {
                 const w = b[2] - b[0];
                 const h = b[3] - b[1];
-                if (w > 0 && h > 0) return { w, h };
+                if (w > 0 || h > 0) return { w, h }; // a flat one still has a length
             }
             return null;
         }
@@ -1888,7 +1945,8 @@ export class UIEngine {
             if (node.geometry.Path) {
                 const resolved = this.scene.getResolvedSubpaths(id);
                 const b = this.scene.renderer?.calculatePathBounds({ subpaths: resolved });
-                if (b && b.maxX > b.minX && b.maxY > b.minY) {
+                // A straight line has no height, and its length is worth knowing.
+                if (b && (b.maxX > b.minX || b.maxY > b.minY)) {
                     return { w: b.maxX - b.minX, h: b.maxY - b.minY };
                 }
             }
@@ -1909,65 +1967,85 @@ export class UIEngine {
         const selection = this.scene.engine!.get_selection();
         if (selection.length === 0) return;
 
-        const id = selection[0];
-        const node = this.scene.getNode(id);
-        if (!node) return;
+        const first = selection[0];
+        if (!this.scene.getNode(first)) return;
 
         // Only write the components the user actually edited. Writing back
         // untouched fields would quantize the exact stored values to the
         // rounded display strings (and spuriously resize on rotation edits).
-        const anyEdit = [
-            this.propX,
-            this.propY,
-            this.propW,
-            this.propH,
-            this.propRotation,
-            this.propSkewX,
-            this.propSkewY,
-            this.propScaleX,
-            this.propScaleY,
-        ].some((i) => this.fieldEdited(i));
-        if (!anyEdit) return;
+        // A field left blank isn't an edit either.
+        const edited = (input: HTMLInputElement | null): number | null => {
+            if (!this.fieldEdited(input)) return null;
+            const v = parseFloat(input!.value);
+            return Number.isFinite(v) ? v : null;
+        };
+        const x = edited(this.propX);
+        const y = edited(this.propY);
+        const w = edited(this.propW);
+        const h = edited(this.propH);
+        const rotation = edited(this.propRotation);
+        const skewX = edited(this.propSkewX);
+        const skewY = edited(this.propSkewY);
+        // Percent fields. ~0 keeps the current factor (scale 0 would collapse
+        // the matrix irrecoverably). Negative values are legal — that's a flip.
+        const factor = (percent: number | null) =>
+            percent !== null && Math.abs(percent) > 0.1 ? percent / 100 : null;
+        const scaleX = factor(edited(this.propScaleX));
+        const scaleY = factor(edited(this.propScaleY));
 
-        const applyEdits = () => {
+        /** What the fields show for a node, unrounded. */
+        const measure = (id: number) => {
+            const node = this.scene.getNode(id);
+            return {
+                bounds: Array.from(this.scene.getNodeBounds(id)),
+                size: node ? this.getNodeDisplaySize(node, id) : null,
+                tc: this.scene.getNodeTransformComponents(id),
+            };
+        };
+        // The fields show the first object. A typed value is what every selected
+        // object should have; a scrub drags the first one there and moves the
+        // rest by as much, so they don't all collapse onto it.
+        const base = measure(first);
+        const target = (value: number, own: number, shown: number) =>
+            pushHistory ? value : own + (value - shown);
+
+        const applyEdits = (id: number) => {
+            const own = measure(id);
+
             // Position — the fields hold the bounding box top-left, so move by
             // the world-space delta from the current bounds, not by setting the
             // transform origin absolutely (which flip/rotation would offset).
-            if (this.fieldEdited(this.propX) || this.fieldEdited(this.propY)) {
-                const b = this.scene.getNodeBounds(id);
-                const worldDx = this.fieldEdited(this.propX)
-                    ? (parseFloat(this.propX!.value) || 0) - b[0]
-                    : 0;
-                const worldDy = this.fieldEdited(this.propY)
-                    ? (parseFloat(this.propY!.value) || 0) - b[1]
-                    : 0;
-                const [ldx, ldy] = this.worldDeltaToLocal(id, worldDx, worldDy);
+            if (x !== null || y !== null) {
+                const [left, top] = own.bounds;
+                const [ldx, ldy] = this.worldDeltaToLocal(
+                    id,
+                    x === null ? 0 : target(x, left, base.bounds[0]) - left,
+                    y === null ? 0 : target(y, top, base.bounds[1]) - top,
+                );
                 this.scene.moveNode(id, ldx, ldy);
             }
 
             // Size (W/H) — the untouched axis keeps its exact current size
             // (the field only shows a rounded value).
-            if (this.fieldEdited(this.propW) || this.fieldEdited(this.propH)) {
-                const cur = this.getNodeDisplaySize(node, id);
-                let newW = this.fieldEdited(this.propW)
-                    ? parseFloat(this.propW!.value) || 0
-                    : (cur?.w ?? 0);
-                let newH = this.fieldEdited(this.propH)
-                    ? parseFloat(this.propH!.value) || 0
-                    : (cur?.h ?? 0);
+            const cur = own.size;
+            if (cur && (w !== null || h !== null)) {
+                let newW = w === null ? cur.w : target(w, cur.w, base.size?.w ?? cur.w);
+                let newH = h === null ? cur.h : target(h, cur.h, base.size?.h ?? cur.h);
                 // Proportion constraint: editing one axis scales the other.
-                if (this.aspectLocked && cur && cur.w > 0 && cur.h > 0) {
-                    if (this.fieldEdited(this.propW) && !this.fieldEdited(this.propH)) {
-                        newH = newW * (cur.h / cur.w);
-                    } else if (this.fieldEdited(this.propH) && !this.fieldEdited(this.propW)) {
-                        newW = newH * (cur.w / cur.h);
-                    }
+                if (this.aspectLocked && cur.w > 0 && cur.h > 0) {
+                    if (h === null) newH = newW * (cur.h / cur.w);
+                    else if (w === null) newW = newH * (cur.w / cur.h);
                 }
-                if (newW > 0 && newH > 0) {
+                // The flat axis of a line stays flat; a size typed there means nothing.
+                if (cur.w === 0) newW = 0;
+                if (cur.h === 0) newH = 0;
+                if ((newW > 0 || cur.w === 0) && (newH > 0 || cur.h === 0)) {
                     // The fields are world-space; a group is sized in world
-                    // units, everything else in its own geometry space.
+                    // units, everything else in its own geometry space. For a
+                    // rotated shape both the field and this conversion go by the
+                    // shape's own sides, not its bounding box.
                     const size =
-                        node.node_type === 'Group'
+                        this.scene.getNode(id)?.node_type === 'Group'
                             ? { w: newW, h: newH }
                             : this.scene.worldSizeToLocal(id, newW, newH);
                     this.scene.resizeNode(id, size.w, size.h);
@@ -1977,48 +2055,37 @@ export class UIEngine {
             // Rotation / skew / scale — components are canonical in the engine.
             // Rotation and scale pivot around the chosen reference point.
             const { ax, ay } = this.refAnchor;
-            if (this.fieldEdited(this.propRotation)) {
-                this.scene.engine!.set_node_rotation_about(
+            const engine = this.scene.engine!;
+            const { tc } = own;
+            if (rotation !== null) {
+                const deg = target(rotation, tc.rotation_deg, base.tc.rotation_deg);
+                engine.set_node_rotation_about(id, deg, ax, ay);
+            }
+            if (skewX !== null || skewY !== null) {
+                engine.set_node_skew(
                     id,
-                    parseFloat(this.propRotation!.value) || 0,
-                    ax,
-                    ay,
+                    skewX === null
+                        ? tc.skew_x_deg
+                        : target(skewX, tc.skew_x_deg, base.tc.skew_x_deg),
+                    skewY === null
+                        ? tc.skew_y_deg
+                        : target(skewY, tc.skew_y_deg, base.tc.skew_y_deg),
                 );
             }
-            if (this.fieldEdited(this.propSkewX) || this.fieldEdited(this.propSkewY)) {
-                const tc = this.scene.getNodeTransformComponents(id);
-                const skewX = this.fieldEdited(this.propSkewX)
-                    ? parseFloat(this.propSkewX!.value) || 0
-                    : tc.skew_x_deg;
-                const skewY = this.fieldEdited(this.propSkewY)
-                    ? parseFloat(this.propSkewY!.value) || 0
-                    : tc.skew_y_deg;
-                this.scene.engine!.set_node_skew(id, skewX, skewY);
+            if (scaleX !== null || scaleY !== null) {
+                engine.set_node_scale_about(id, scaleX ?? tc.scale_x, scaleY ?? tc.scale_y, ax, ay);
             }
-            if (this.fieldEdited(this.propScaleX) || this.fieldEdited(this.propScaleY)) {
-                const tc = this.scene.getNodeTransformComponents(id);
-                // Percent fields; empty or ~0 entries keep the current factor
-                // (scale 0 would collapse the matrix irrecoverably). Negative
-                // values are legal — that's a flip.
-                const parseScale = (el: HTMLInputElement, cur: number) => {
-                    const v = (parseFloat(el.value) || 0) / 100;
-                    return Math.abs(v) > 0.001 ? v : cur;
-                };
-                const sx = this.fieldEdited(this.propScaleX)
-                    ? parseScale(this.propScaleX!, tc.scale_x)
-                    : tc.scale_x;
-                const sy = this.fieldEdited(this.propScaleY)
-                    ? parseScale(this.propScaleY!, tc.scale_y)
-                    : tc.scale_y;
-                this.scene.engine!.set_node_scale_about(id, sx, sy, ax, ay);
-            }
+        };
+        // A selected child of a selected group already goes where the group does.
+        const applyAll = () => {
+            for (const id of this.scene.dedupSelection(selection)) applyEdits(id);
         };
 
         // One undo step per edit: transaction() snapshots once and suppresses
         // the inner wrappers' own pushes. Scrub gestures (pushHistory=false)
         // already run inside a beginGesture()/endGesture() bracket.
-        if (pushHistory) this.scene.transaction(applyEdits);
-        else applyEdits();
+        if (pushHistory) this.scene.transaction(applyAll);
+        else applyAll();
 
         this.scene.invalidateCache();
         // Full field re-sync so values and the per-field synced markers reflect
@@ -2027,7 +2094,31 @@ export class UIEngine {
         this.updateLayerList();
     }
 
+    /** Nodes read during the current syncWithSelection. */
+    private _syncedNodes: Map<number, SceneNode | null> | null = null;
+
+    /** A node's JSON. The panel needs the same ones for the header, the fills
+     *  and the strokes, and each read serializes the whole node (a path with all
+     *  its points), so within one sync they are read once. */
+    private readNode(id: number): SceneNode | null {
+        const known = this._syncedNodes?.get(id);
+        if (known !== undefined) return known;
+        const node = this.scene.getNode(id) ?? null;
+        this._syncedNodes?.set(id, node);
+        return node;
+    }
+
     syncWithSelection(opts: { interactive?: boolean; gesture?: boolean } = {}) {
+        const outer = this._syncedNodes;
+        this._syncedNodes = new Map();
+        try {
+            this.syncPanel(opts);
+        } finally {
+            this._syncedNodes = outer;
+        }
+    }
+
+    private syncPanel(opts: { interactive?: boolean; gesture?: boolean }) {
         // `gesture` = a per-pointermove call from a live transform gesture
         // (move/resize/rotate/point drag). Only the transform numbers can
         // change frame-to-frame, so everything else — fills/strokes/effects
@@ -2071,7 +2162,7 @@ export class UIEngine {
             return;
         }
 
-        const node = this.scene.getNode(selection[0]);
+        const node = this.readNode(selection[0]);
         if (!node) {
             this.clearPropertyPanel();
             if (!interactive) {
@@ -2185,15 +2276,15 @@ export class UIEngine {
             // family may not exist yet (they are created on demand), and
             // assigning a value with no matching option blanks the control.
             this.fontPicker?.setValue(node.geometry.Text.font_family || '');
-            if (this.textFontSize)
+            if (this.textFontSize && this._typingIn !== this.textFontSize)
                 this.textFontSize.value = String(node.geometry.Text.font_size || 32);
-            if (this.textLineHeight)
+            if (this.textLineHeight && this._typingIn !== this.textLineHeight)
                 this.textLineHeight.value = String(node.geometry.Text.line_height || 1.2);
             if (this.textAlign) this.textAlign.value = String(node.geometry.Text.text_align || 0);
             if (this.textWeight)
                 this.textWeight.value = String(node.geometry.Text.font_weight || 400);
             if (this.textItalic) this.textItalic.value = node.geometry.Text.italic ? '1' : '0';
-            if (this.textLetterSpacing)
+            if (this.textLetterSpacing && this._typingIn !== this.textLetterSpacing)
                 this.textLetterSpacing.value = String(node.geometry.Text.letter_spacing || 0);
         } else {
             if (this.typographySection) this.typographySection.style.display = 'none';
@@ -2255,36 +2346,44 @@ export class UIEngine {
         this.fontPicker = null;
     }
 
-    /** Apply typography properties from the side panel to the selected text node. */
-    private updateTextPropertiesNoHistory() {
-        const selection = this.scene.engine!.get_selection();
-        if (selection.length !== 1) return;
-        const id = selection[0];
-        const node = this.scene.getNode(id);
-        if (!node?.geometry?.Text) return;
+    /**
+     * Apply one typography field to every selected text. The others are left
+     * alone: they show the first text's values, not each one's. A field that is
+     * blank or half-typed changes nothing.
+     */
+    private updateTextPropertiesNoHistory(
+        field: HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement,
+    ) {
+        const engine = this.scene.engine!;
+        const ids = Array.from(engine.get_selection()).filter(
+            (id) => this.scene.getNodeGeometry(id)?.Text,
+        );
+        if (ids.length === 0) return;
 
-        const fontFamily = this.textFontFamily?.value ?? '';
-        const textAlign = parseInt(this.textAlign?.value ?? '0', 10);
-        const lineHeight = parseFloat(this.textLineHeight?.value ?? '1.2');
-        const fontSize = parseFloat(this.textFontSize?.value ?? '32');
+        const value = field.value;
+        const num = parseFloat(value);
+        // The content belongs to the text it is shown for.
+        for (const id of field === this.textContentInput ? ids.slice(0, 1) : ids) {
+            const t = this.scene.getNodeGeometry(id)!.Text!;
+            const layout = (family: string, align: number, lineHeight: number) =>
+                engine.set_text_properties(id, family, align, lineHeight);
+            const face = (weight: number, italic: boolean, spacing: number) =>
+                engine.set_text_style(id, weight, italic, spacing);
+            const weight = t.font_weight ?? 400;
+            const italic = t.italic ?? false;
+            const spacing = t.letter_spacing ?? 0;
 
-        // Update font size via setTextContent
-        // NOTE: we need a way to set properties without history for live preview
-        // Let's add set_text_properties_no_history to engine if needed,
-        // or just use the current one and assume history was already saved by the listener.
-
-        const fontWeight = parseInt(this.textWeight?.value ?? '400', 10);
-        const italic = (this.textItalic?.value ?? '0') === '1';
-        const letterSpacing = parseFloat(this.textLetterSpacing?.value ?? '0') || 0;
-
-        // Content from the panel field (populated on selection, so it reflects
-        // the node's text unless the user edited it here).
-        const content = this.textContentInput
-            ? this.textContentInput.value
-            : node.geometry.Text.content;
-        this.scene.engine!.set_text_content(id, content, fontSize);
-        this.scene.engine!.set_text_properties(id, fontFamily, textAlign, lineHeight);
-        this.scene.engine!.set_text_style(id, fontWeight, italic, letterSpacing);
+            if (field === this.textContentInput) engine.set_text_content(id, value, t.font_size);
+            else if (field === this.textFontFamily) layout(value, t.text_align, t.line_height);
+            else if (field === this.textItalic) face(weight, value === '1', spacing);
+            else if (!Number.isFinite(num)) break;
+            else if (field === this.textAlign) layout(t.font_family, num, t.line_height);
+            else if (field === this.textWeight) face(num, italic, spacing);
+            else if (field === this.textLetterSpacing) face(weight, italic, num);
+            else if (num <= 0) break;
+            else if (field === this.textFontSize) engine.set_text_content(id, t.content, num);
+            else if (field === this.textLineHeight) layout(t.font_family, t.text_align, num);
+        }
 
         this.scene.invalidateCache();
         this.syncWithSelection({ interactive: true }); // Don't re-focus inputs
@@ -2334,7 +2433,11 @@ export class UIEngine {
             if (seen.has(id)) return;
             const typeNum = this.scene.getNodeType(id);
             const isGroup = typeNum !== undefined && UIEngine.NODE_TYPE_KEY[typeNum] === 'Group';
-            const opaque = isGroup && kind === 'fills' && this.scene.getNodeLivePaint(id);
+            const opaque =
+                isGroup &&
+                ((kind === 'fills' && this.scene.getNodeLivePaint(id)) ||
+                    // Paints its result with its own style, never its operands.
+                    this.scene.isBooleanGroup(id));
             if (isGroup && !opaque) {
                 const children = this.scene.getNodeChildren(id);
                 if (children) for (const c of children) visit(c);
@@ -2382,7 +2485,7 @@ export class UIEngine {
         | { mode: 'mixedCount'; rep: any } {
         const arrays: any[][] = [];
         for (const id of this.getPaintTargets(kind)) {
-            const n = this.scene.getNode(id);
+            const n = this.readNode(id);
             if (n) arrays.push(((n.style as any)[kind] as any[]) || []);
         }
         if (arrays.length === 0) return { mode: 'uniform', rows: [] };
@@ -2403,6 +2506,22 @@ export class UIEngine {
     /** True while a color-picker drag (repeated `live` applyPaintEdit calls)
      *  owns an open history gesture that we must close on the settling edit. */
     private _paintGestureOpen = false;
+
+    /** Close the gesture live edits opened, keeping what they applied. */
+    private settlePaintGesture() {
+        if (!this._paintGestureOpen) return;
+        this._paintGestureOpen = false;
+        this.scene.endGesture();
+    }
+
+    /** Wire a numeric paint field: each keystroke applies live, and 'change'
+     *  settles them as one undo step. So does leaving the field, since typing a
+     *  value and then the original one fires no 'change'. */
+    private bindPaintField(input: HTMLInputElement, apply: (live: boolean) => void) {
+        input.addEventListener('input', () => apply(true));
+        input.addEventListener('change', () => apply(false));
+        input.addEventListener('blur', () => this.settlePaintGesture());
+    }
 
     /**
      * Apply `mutate` to EACH paint target's own `fills`/`strokes` array,
@@ -2544,8 +2663,7 @@ export class UIEngine {
                     else if (arr[slotIndex]) arr[slotIndex].width = w;
                 }, live);
             };
-            wInput.addEventListener('input', () => applyWidth(true));
-            wInput.addEventListener('change', () => applyWidth(false));
+            this.bindPaintField(wInput, applyWidth);
             this.makeScrubbable(wLabel, wInput, () => applyWidth(true));
 
             wContainer.append(wLabel, wInput);
@@ -2571,9 +2689,15 @@ export class UIEngine {
 
     /** Cache of data-URI previews for pattern tile images, keyed by image id. */
     private _patternPreviewCache = new Map<number, string | null>();
+    private _patternPreviewEngine: unknown = null;
 
     /** A data-URI preview for a pattern's tile image (from the engine's bytes). */
     private _patternPreviewUri(imageId: number): string | null {
+        // Image ids are per document.
+        if (this._patternPreviewEngine !== this.scene.engine) {
+            this._patternPreviewEngine = this.scene.engine;
+            this._patternPreviewCache.clear();
+        }
         if (this._patternPreviewCache.has(imageId)) return this._patternPreviewCache.get(imageId)!;
         let uri: string | null = null;
         try {
@@ -2837,7 +2961,7 @@ export class UIEngine {
             // imported pattern fills — patterns can only be created via import).
             // Mesh is offered only for geometry that can carry one (not Text).
             const meshCapable = targets.every((id) => {
-                const t = this.scene.getNode(id)?.node_type;
+                const t = this.readNode(id)?.node_type;
                 return t === 'Rect' || t === 'Ellipse' || t === 'Path';
             });
             const typeSel = document.createElement('select');
@@ -3298,17 +3422,15 @@ export class UIEngine {
         pos.max = '100';
         pos.value = String(Math.round(stop.offset * 100));
 
-        const updatePos = () => {
+        const updatePos = (live: boolean) => {
             const v = Math.max(0, Math.min(100, parseFloat(pos.value) || 0)) / 100;
             commit((f) => {
                 (f[index] as Gradient).stops[si].offset = v;
-            });
+            }, live);
         };
 
-        pos.addEventListener('change', updatePos);
-        pos.addEventListener('input', updatePos);
-
-        this.makeScrubbable(posLabel, pos, updatePos);
+        this.bindPaintField(pos, updatePos);
+        this.makeScrubbable(posLabel, pos, () => updatePos(true));
 
         posContainer.appendChild(posLabel);
         posContainer.appendChild(pos);
@@ -3328,17 +3450,15 @@ export class UIEngine {
         alpha.max = '100';
         alpha.value = String(Math.round((stop.color.a ?? 1) * 100));
 
-        const updateAlpha = () => {
+        const updateAlpha = (live: boolean) => {
             const a = Math.max(0, Math.min(100, parseFloat(alpha.value) || 0)) / 100;
             commit((f) => {
                 (f[index] as Gradient).stops[si].color.a = a;
-            });
+            }, live);
         };
 
-        alpha.addEventListener('change', updateAlpha);
-        alpha.addEventListener('input', updateAlpha);
-
-        this.makeScrubbable(alphaLabel, alpha, updateAlpha);
+        this.bindPaintField(alpha, updateAlpha);
+        this.makeScrubbable(alphaLabel, alpha, () => updateAlpha(true));
 
         alphaContainer.appendChild(alphaLabel);
         alphaContainer.appendChild(alpha);
@@ -3384,19 +3504,17 @@ export class UIEngine {
             angleInput.type = 'number';
             angleInput.value = String(Math.round(UIEngine.gradientAngle(fill)));
 
-            const updateAngle = () => {
+            const updateAngle = (live: boolean) => {
                 commit((f) => {
                     UIEngine.rotateGradientTo(
                         f[index] as Gradient,
                         parseFloat(angleInput.value) || 0,
                     );
-                });
+                }, live);
             };
 
-            angleInput.addEventListener('change', updateAngle);
-            angleInput.addEventListener('input', updateAngle);
-
-            this.makeScrubbable(angleLabel, angleInput, updateAngle);
+            this.bindPaintField(angleInput, updateAngle);
+            this.makeScrubbable(angleLabel, angleInput, () => updateAngle(true));
 
             angleContainer.appendChild(angleLabel);
             angleContainer.appendChild(angleInput);
@@ -3524,7 +3642,7 @@ export class UIEngine {
             // `live` keeps intermediate frames (scrub via makeScrubbable, or
             // keystrokes) inside one gesture; the 'change' (settle) closes it so
             // the edit is a single undo step.
-            const updateStrokeWidth = (live = true) => {
+            const updateStrokeWidth = (live: boolean) => {
                 // `min="0"` only constrains the spinner — a typed or pasted "-8"
                 // sails past it. A negative width renders as no stroke at all
                 // while the panel still shows a colour swatch, and (since the
@@ -3537,10 +3655,9 @@ export class UIEngine {
                 }, live);
             };
 
-            wInput.addEventListener('input', () => updateStrokeWidth(true));
-            wInput.addEventListener('change', () => updateStrokeWidth(false));
+            this.bindPaintField(wInput, updateStrokeWidth);
 
-            this.makeScrubbable(wLabel, wInput, updateStrokeWidth);
+            this.makeScrubbable(wLabel, wInput, () => updateStrokeWidth(true));
 
             wContainer.appendChild(wLabel);
             wContainer.appendChild(wInput);
@@ -3698,40 +3815,6 @@ export class UIEngine {
         this.strokesList.appendChild(row);
     }
 
-    private updateNodeStyle(
-        _node: SceneNode,
-        styleOverrides: Partial<NodeStyle>,
-        skipSync: boolean = false,
-    ) {
-        const selection = this.scene.engine!.get_selection();
-        if (selection.length === 0) return;
-
-        const applyToNodeAndChildren = (id: number) => {
-            const targetNode = this.scene.getNode(id);
-            if (!targetNode) return;
-
-            const newStyle = { ...targetNode.style, ...styleOverrides };
-            this.scene.setNodeStyleNoHistory(id, JSON.stringify(newStyle));
-
-            const nodeTypeNum = this.scene.getNodeType(id);
-            if (nodeTypeNum !== undefined && UIEngine.NODE_TYPE_KEY[nodeTypeNum] === 'Group') {
-                const children = this.scene.getNodeChildren(id);
-                if (children) {
-                    for (const childId of children) {
-                        applyToNodeAndChildren(childId);
-                    }
-                }
-            }
-        };
-
-        for (const id of selection) {
-            applyToNodeAndChildren(id);
-        }
-
-        this.scene.saveMoveHistory();
-        if (!skipSync) this.syncWithSelection();
-    }
-
     /**
      * Update the selection highlight on existing panel rows WITHOUT rebuilding
      * the DOM. Selecting a row must not rebuild the list, or the second click of
@@ -3851,7 +3934,7 @@ export class UIEngine {
                 <div class="layer-item-row" style="padding-left: ${indent + 4}px">
                     ${chevronHtml}
                     <span class="layer-icon">${icon}</span>
-                    <span class="layer-name" data-node-id="${id}">${nodeName || `Node ${id}`}</span>
+                    <span class="layer-name" data-node-id="${id}">${escapeHtml(nodeName || `Node ${id}`)}</span>
                     ${maskBadge}${livePaintBadge}
                     <span class="layer-actions">
                         <span class="layer-lock-btn" data-lock-id="${id}" title="${nodeLocked ? 'Unlock' : 'Lock'}">${lockIcon}</span>
@@ -4804,7 +4887,7 @@ export class UIEngine {
      *  WORLD coordinates as an SVG `d` string (so `<textPath>` flows correctly). */
     private textPathsForExport(nodes: SVGExportInput['nodes']): SVGExportInput['textPaths'] {
         const out: NonNullable<SVGExportInput['textPaths']> = {};
-        for (const [textId, pathId] of this.scene.textPathLinks) {
+        for (const [textId, pathId] of this.scene.getTextPathLinks()) {
             if (!nodes[textId] || !nodes[pathId]) continue;
             const subs = this.scene.getResolvedSubpaths(pathId);
             const t = this.scene.getTransform(pathId); // row-major world affine
@@ -4852,8 +4935,8 @@ export class UIEngine {
 
             if (isTopLevel) {
                 const t = this.scene.getTransform(id);
-                // Convert Skia row-major [a, b, tx, c, d, ty, ...] to column-major [a, b, 0, c, d, 0, tx, ty, 1]
-                localTransforms[id] = [t[0], t[1], 0, t[3], t[4], 0, t[2], t[5], 1];
+                // Convert Skia row-major [a, b, tx, c, d, ty, ...] to column-major [a, c, 0, b, d, 0, tx, ty, 1]
+                localTransforms[id] = [t[0], t[3], 0, t[1], t[4], 0, t[2], t[5], 1];
             } else {
                 localTransforms[id] = Array.from(this.scene.getNodeLocalTransform(id));
             }
@@ -5204,9 +5287,23 @@ export class UIEngine {
      * to tile images first (async), then the rest of the import runs
      * synchronously so post-processing (`afterImport`, e.g. drop-centering)
      * still happens inside the same transaction.
+     *
+     * `beforeImport` runs once the async part is done, right before the scene is
+     * touched. Rejects when the text isn't an SVG, or when the user has switched
+     * to another document by then — the artwork belongs to the one they started
+     * the import from.
      */
-    async parseSVG(svgText: string, afterImport?: (newRootIds: number[]) => void) {
+    async parseSVG(
+        svgText: string,
+        afterImport?: (newRootIds: number[]) => void,
+        beforeImport?: () => void,
+    ) {
+        const target = this.scene.engine;
         const doc = new DOMParser().parseFromString(svgText, 'image/svg+xml');
+        if (doc.querySelector('parsererror') || !doc.querySelector('svg')) {
+            throw new Error('The file is not a valid SVG.');
+        }
+        stripActiveContent(doc);
         const patternImages = await this.rasterizePatterns(doc);
         // Rasterize elements whose filter has primitives we can't map natively;
         // this tags them with __rasterFilter which parseSVGInternal turns into an
@@ -5215,6 +5312,10 @@ export class UIEngine {
         // Decode <image> elements up-front (intrinsic size, preserveAspectRatio
         // fitting, SVG-in-image rasterization); tags each with __imageFit.
         await this.preprocessImages(doc);
+        beforeImport?.();
+        if (this.scene.engine !== target) {
+            throw new Error('Another document was opened before the import finished.');
+        }
         // One user action, so one analytics event: the per-node helpers below
         // would otherwise emit two events per imported element (a 2000-element
         // file fired 4000), and each one reaches the backend's cookie/dataLayer
@@ -5344,19 +5445,25 @@ export class UIEngine {
     private async rasterizeFilteredElements(doc: Document): Promise<void> {
         const svg = doc.querySelector('svg');
         if (!svg) return;
-        // Candidates: elements with a filter= attr whose filter is unsupported.
+        // Candidates: elements with a filter whose filter is unsupported.
         const candidates: Element[] = [];
-        for (const el of Array.from(doc.querySelectorAll('[filter]'))) {
+        for (const el of Array.from(doc.querySelectorAll('[filter], [style*="filter"]'))) {
             if (this.parseFilterEffects(el, doc) === 'rasterize') candidates.push(el);
         }
         if (candidates.length === 0) return;
 
         // getBBox needs the SVG live in the document; attach a hidden clone-host.
+        // In a shadow root, or the file's own <style> would restyle the editor
+        // for as long as the clone is attached.
         const host = document.createElement('div');
         host.style.cssText =
             'position:absolute;left:-99999px;top:0;width:0;height:0;overflow:hidden';
         const liveSvg = svg.cloneNode(true) as SVGSVGElement;
-        host.appendChild(liveSvg);
+        host.attachShadow({ mode: 'open' }).appendChild(liveSvg);
+        // The clone has the same elements in the same order, which finds the
+        // counterpart of an element that has no id.
+        const sourceEls = Array.from(svg.querySelectorAll('*'));
+        const liveEls = liveSvg.querySelectorAll('*');
         document.body.appendChild(host);
         const defsHtml = this.collectDefsHtml(doc);
         // The visible canvas in user units, used to bound filter regions.
@@ -5370,15 +5477,14 @@ export class UIEngine {
                 : null;
         try {
             for (const el of candidates) {
-                const id = el.getAttribute('id');
                 // Find the matching live element for getBBox.
-                const live = id ? liveSvg.querySelector(`#${CSS.escape(id)}`) : null;
+                const live = liveEls[sourceEls.indexOf(el)];
                 let bx = 0,
                     by = 0,
                     bw = 0,
                     bh = 0;
                 try {
-                    const bb = (live as SVGGraphicsElement | null)?.getBBox?.();
+                    const bb = (live as SVGGraphicsElement | undefined)?.getBBox?.();
                     if (bb) {
                         bx = bb.x;
                         by = bb.y;
@@ -5562,16 +5668,21 @@ export class UIEngine {
     private parseImageDataUri(
         href: string,
     ): { bytes: Uint8Array; mime: string; isSvg: boolean; loadUri: string } | null {
-        const m = href.match(/^data:([^;,]*)(;base64)?,(.*)$/s);
+        const m = href.match(/^data:([^;,]*)(?:;(?!base64,)[^;,]*)*(;base64)?,(.*)$/s);
         if (!m) return null;
         let mime = (m[1] || 'image/png').toLowerCase();
         let bytes: Uint8Array;
-        if (m[2]) {
-            const bin = atob(m[3]);
-            bytes = new Uint8Array(bin.length);
-            for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-        } else {
-            bytes = new TextEncoder().encode(decodeURIComponent(m[3]));
+        try {
+            const data = decodeURIComponent(m[3]);
+            if (m[2]) {
+                const bin = atob(data);
+                bytes = new Uint8Array(bin.length);
+                for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+            } else {
+                bytes = new TextEncoder().encode(data);
+            }
+        } catch {
+            return null; // corrupt data: skip this image, keep the rest of the file
         }
         // gzip magic → svgz. (DecompressionStream isn't sync; handled in loadImage.)
         const isGzip = bytes.length > 2 && bytes[0] === 0x1f && bytes[1] === 0x8b;
@@ -5848,6 +5959,9 @@ export class UIEngine {
         const svg = doc.querySelector('svg');
         if (!svg) return;
 
+        // The root viewport in user units, which percentages resolve against.
+        const viewport = { w: 0, h: 0 };
+
         // Parse viewBox for offset/scaling with preserveAspectRatio
         let vbMatrix = identityMatrix();
         const viewBox = svg.getAttribute('viewBox');
@@ -5862,9 +5976,24 @@ export class UIEngine {
                 const vbWidth = parts[2],
                     vbHeight = parts[3];
 
-                // Determine the SVG element's intrinsic size
-                const svgWidth = parseFloat(svg.getAttribute('width') || '0');
-                const svgHeight = parseFloat(svg.getAttribute('height') || '0');
+                // Determine the SVG element's intrinsic size. A percentage is of
+                // whatever page the file is embedded in, so it isn't one; a
+                // missing side follows the other through the viewBox's aspect.
+                const side = (name: string): number => {
+                    const v = svg.getAttribute(name);
+                    return v?.trim().endsWith('%') ? 0 : parseSvgLength(v, 0);
+                };
+                let svgWidth = side('width');
+                let svgHeight = side('height');
+                if (vbWidth > 0 && vbHeight > 0) {
+                    if (svgWidth > 0 && !(svgHeight > 0)) {
+                        svgHeight = (svgWidth * vbHeight) / vbWidth;
+                    } else if (svgHeight > 0 && !(svgWidth > 0)) {
+                        svgWidth = (svgHeight * vbWidth) / vbHeight;
+                    }
+                }
+                viewport.w = vbWidth;
+                viewport.h = vbHeight;
 
                 if (svgWidth > 0 && svgHeight > 0 && vbWidth > 0 && vbHeight > 0) {
                     // Use preserveAspectRatio to compute the correct viewBox transform
@@ -5887,6 +6016,17 @@ export class UIEngine {
                 vbMatrix = translateMatrix(-parts[0], -parts[1]);
             }
         }
+        if (!(viewport.w > 0 && viewport.h > 0)) {
+            const docW = this.scene.engine?.get_document_width() ?? 1000;
+            const docH = this.scene.engine?.get_document_height() ?? 1000;
+            viewport.w = parseSvgLength(svg.getAttribute('width'), docW, { percentBasis: docW });
+            viewport.h = parseSvgLength(svg.getAttribute('height'), docH, { percentBasis: docH });
+        }
+        /** A length attribute along the x / y axis, percentages included. */
+        const lenX = (el: Element, name: string, fallback = 0): number =>
+            parseSvgLength(el.getAttribute(name), fallback, { percentBasis: viewport.w });
+        const lenY = (el: Element, name: string, fallback = 0): number =>
+            parseSvgLength(el.getAttribute(name), fallback, { percentBasis: viewport.h });
 
         // Color parser: hex (3/4/6/8), rgb[a](), hsl[a](), named colors, url() refs
         const _parseColor = (colorStr: string | null): string | null => {
@@ -5932,7 +6072,7 @@ export class UIEngine {
             const props: Record<string, string> = {};
             for (const decl of styleAttr.split(';')) {
                 const [key, val] = decl.split(':').map((s) => s.trim());
-                if (key && val) props[key] = val;
+                if (key && val) props[key] = val.replace(/\s*!\s*important$/i, '');
             }
             return props;
         };
@@ -5968,9 +6108,14 @@ export class UIEngine {
             'stroke-dasharray',
             'stroke-dashoffset',
             'stroke-miterlimit',
-            'opacity',
+            'stroke-opacity',
             'fill-opacity',
             'fill-rule',
+            'color',
+            'marker',
+            'marker-start',
+            'marker-mid',
+            'marker-end',
             'visibility',
             'image-rendering',
             'font-size',
@@ -5981,6 +6126,8 @@ export class UIEngine {
             'font-weight',
             'font-style',
             'letter-spacing',
+            'line-height',
+            'text-anchor',
         ];
 
         /** Read an element's own presentation attributes (explicit attr + inline style)
@@ -5993,7 +6140,16 @@ export class UIEngine {
             const inlineStyles = parseInlineStyle(el);
             for (const attr of INHERITABLE_ATTRS) {
                 const val = getStyleAttr(el, attr, inlineStyles);
-                if (val !== null && val !== 'inherit') {
+                if (val === null || val === 'inherit') continue;
+                if (attr === 'font-size') {
+                    // Inherited as a computed size: "1.5em" means the parent's
+                    // size here, and must not apply again to each descendant.
+                    const parentFs = Number(parentStyles['font-size'] ?? 16);
+                    const ctx = { fontSize: parentFs, percentBasis: parentFs };
+                    merged[attr] = String(parseSvgLength(val, parentFs, ctx));
+                } else if (attr === 'color' && /^currentcolor$/i.test(val)) {
+                    // The parent's color, which is already there.
+                } else {
                     merged[attr] = val;
                 }
             }
@@ -6014,6 +6170,20 @@ export class UIEngine {
             return fallback;
         };
 
+        /** A fill/stroke value, with `currentColor` replaced by the `color` in force. */
+        const resolvePaintAttr = (
+            el: Element,
+            attr: 'fill' | 'stroke',
+            inlineStyles: Record<string, string>,
+            inherited: InheritedStyles,
+            fallback: string | null,
+        ): string | null => {
+            const v = resolveAttr(el, attr, inlineStyles, inherited, fallback);
+            if (!v || !/^currentcolor$/i.test(v)) return v;
+            const color = resolveAttr(el, 'color', inlineStyles, inherited, '#000000');
+            return color && !/^currentcolor$/i.test(color) ? color : (inherited.color ?? '#000000');
+        };
+
         /** Result of parsing a fill/stroke attribute: either a solid hex (with alpha) or a gradient. */
         type ParsedPaint =
             | { type: 'solid'; hex: string; alpha: number }
@@ -6030,22 +6200,40 @@ export class UIEngine {
             return p ? { type: 'pattern', pattern: p } : null;
         };
 
+        /** What gradients need to resolve classes and percentages like shapes do. */
+        const gradientContext = {
+            viewport,
+            style: (el: Element, prop: string): string | null => {
+                const v = getStyleAttr(el, prop, parseInlineStyle(el));
+                if (!v || !/^currentcolor$/i.test(v)) return v;
+                for (let cur: Element | null = el; cur; cur = cur.parentElement) {
+                    const color = getStyleAttr(cur, 'color', parseInlineStyle(cur));
+                    if (color && !/^(currentcolor|inherit)$/i.test(color)) return color;
+                }
+                return '#000000';
+            },
+        };
+
+        /** The paint a url(#...) names, or the fallback color written after it. */
+        const parsePaintRef = (value: string, geo?: GradientGeo): ParsedPaint | null => {
+            const pat = resolvePatternRef(value);
+            if (pat) return pat;
+            const grad = resolveGradient(doc, value, geo, gradientContext);
+            if (grad) return { type: 'gradient', data: grad };
+            const fallback = parseCssColor(value.replace(/url\s*\([^)]*\)/, ''));
+            return fallback ? { type: 'solid', hex: fallback.hex, alpha: fallback.alpha } : null;
+        };
+
         const parseFill = (
             el: Element,
             inlineStyles: Record<string, string>,
             inherited: InheritedStyles,
             geo?: GradientGeo,
         ): ParsedPaint | null => {
-            const fill = resolveAttr(el, 'fill', inlineStyles, inherited, '#000000');
+            const fill = resolvePaintAttr(el, 'fill', inlineStyles, inherited, '#000000');
             if (fill === 'none' || fill === 'transparent') return null;
             // Paint-server url(#...): pattern (rasterized tile) or gradient.
-            if (fill?.match(/url\s*\(/)) {
-                const pat = resolvePatternRef(fill);
-                if (pat) return pat;
-                const grad = resolveGradient(doc, fill, geo);
-                if (grad) return { type: 'gradient', data: grad };
-                return null;
-            }
+            if (fill?.match(/url\s*\(/)) return parsePaintRef(fill, geo);
             const parsed = parseCssColor(fill || '');
             return parsed ? { type: 'solid', hex: parsed.hex, alpha: parsed.alpha } : null;
         };
@@ -6056,15 +6244,9 @@ export class UIEngine {
             inherited: InheritedStyles,
             geo?: GradientGeo,
         ): ParsedPaint | null => {
-            const stroke = resolveAttr(el, 'stroke', inlineStyles, inherited, null);
+            const stroke = resolvePaintAttr(el, 'stroke', inlineStyles, inherited, null);
             if (!stroke || stroke === 'none' || stroke === 'transparent') return null;
-            if (stroke.match(/url\s*\(/)) {
-                const pat = resolvePatternRef(stroke);
-                if (pat) return pat;
-                const grad = resolveGradient(doc, stroke, geo);
-                if (grad) return { type: 'gradient', data: grad };
-                return null;
-            }
+            if (stroke.match(/url\s*\(/)) return parsePaintRef(stroke, geo);
             const parsed = parseCssColor(stroke);
             return parsed ? { type: 'solid', hex: parsed.hex, alpha: parsed.alpha } : null;
         };
@@ -6104,35 +6286,65 @@ export class UIEngine {
             };
         };
 
+        /**
+         * An element's own opacity and blend mode. Neither inherits: they apply
+         * once, to the element painted as a whole, so a container's go on the
+         * group it becomes rather than on each thing inside it.
+         */
+        const compositingOf = (el: Element): { opacity: number; blendMode: number } => {
+            const inlineStyles = parseInlineStyle(el);
+            // Opacity must be a bare number or percentage per SVG; an invalid
+            // value (units like "0.1mm", junk) is ignored → the 1.0 default.
+            // parseFloat is too lenient here ("0.1mm" → 0.1), so match strictly.
+            let opacity = 1;
+            const m = (getStyleAttr(el, 'opacity', inlineStyles) || '1')
+                .trim()
+                .match(/^([+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)(%?)$/);
+            if (m) {
+                const v = parseFloat(m[1]) / (m[2] ? 100 : 1);
+                if (Number.isFinite(v)) opacity = Math.max(0, Math.min(1, v));
+            }
+            const css = getMatchedCSSStyles(el)['mix-blend-mode']?.value;
+            const blend = (inlineStyles['mix-blend-mode'] ?? css ?? '').trim();
+            const at = BLEND_MODE_MAP.indexOf(blend as (typeof BLEND_MODE_MAP)[number]);
+            return { opacity, blendMode: Math.max(0, at) };
+        };
+
+        /** Apply a container's compositing to the single node it became. */
+        const applyContainerStyle = (el: Element, id: number | undefined) => {
+            if (id === undefined) return;
+            const { opacity, blendMode } = compositingOf(el);
+            if (opacity === 1 && blendMode === 0) return;
+            const style = this.scene.getNodeStyle(id);
+            if (!style) return;
+            style.opacity = (style.opacity ?? 1) * opacity;
+            if (blendMode) style.blend_mode = blendMode;
+            this.scene.setNodeStyleNoHistory(id, JSON.stringify(style));
+        };
+
+        /**
+         * @param strokeScale  Scale already baked into the geometry, which the
+         *                     stroke has to be given separately.
+         * @param composite    False when the caller applies the element's opacity
+         *                     and blend mode to a group instead.
+         */
         const applyStyle = (
             id: number,
             el: Element,
             inherited: InheritedStyles,
             geo?: GradientGeo,
+            strokeScale = 1,
+            composite = true,
         ) => {
             const inlineStyles = parseInlineStyle(el);
             const fillPaint = parseFill(el, inlineStyles, inherited, geo);
             const strokePaint = parseStroke(el, inlineStyles, inherited, geo);
-            const sw = parseSvgLength(
-                resolveAttr(el, 'stroke-width', inlineStyles, inherited, '1'),
-                1,
-            );
-            // Element opacity. Must be a bare number or percentage per SVG; an
-            // invalid value (units like "0.1mm", junk) is ignored → the 1.0
-            // default. parseFloat is too lenient here ("0.1mm" → 0.1), so match
-            // strictly. This matters now that opacity is folded into the emitted
-            // fill/stroke alpha. clipPath children ignore opacity entirely
-            // (handled where the clip group is built).
-            let op = 1;
-            {
-                const s = (resolveAttr(el, 'opacity', inlineStyles, inherited, '1') || '1').trim();
-                const m = s.match(/^([+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)(%?)$/);
-                if (m) {
-                    let v = parseFloat(m[1]);
-                    if (m[2]) v /= 100;
-                    if (Number.isFinite(v)) op = Math.max(0, Math.min(1, v));
-                }
-            }
+            const sw =
+                strokeScale *
+                parseSvgLength(resolveAttr(el, 'stroke-width', inlineStyles, inherited, '1'), 1);
+            const { opacity, blendMode } = composite
+                ? compositingOf(el)
+                : { opacity: 1, blendMode: 0 };
 
             // Parse fill-opacity and stroke-opacity (multiply into paint alpha)
             const fillOpacity = parseFloat(
@@ -6180,26 +6392,19 @@ export class UIEngine {
             if (dashArr && dashArr !== 'none') {
                 dashArray = dashArr
                     .split(/[,\s]+/)
-                    .map(Number)
+                    .map((n) => parseSvgLength(n, NaN) * strokeScale)
                     .filter((n) => !Number.isNaN(n));
             }
             let dashOffset = 0;
             const dashOff = resolveAttr(el, 'stroke-dashoffset', inlineStyles, inherited, null);
-            if (dashOff) dashOffset = parseFloat(dashOff) || 0;
+            if (dashOff) dashOffset = parseSvgLength(dashOff, 0) * strokeScale;
 
-            // Corner radius (rects)
+            // Corner radius (rects). Either axis defaults to the other.
             let cornerRadius = 0;
-            const rx = el.getAttribute('rx');
-            if (rx) cornerRadius = parseSvgLength(rx, 0);
-
-            // mix-blend-mode from inline style
-            let blendMode = 0;
-            const blendStr = inlineStyles['mix-blend-mode'];
-            if (blendStr) {
-                const bmIdx = BLEND_MODE_MAP.indexOf(
-                    blendStr.trim() as (typeof BLEND_MODE_MAP)[number],
-                );
-                if (bmIdx > 0) blendMode = bmIdx;
+            if ((el.localName || el.tagName).toLowerCase() === 'rect') {
+                const rx = el.getAttribute('rx');
+                if (rx && rx !== 'auto') cornerRadius = lenX(el, 'rx');
+                else cornerRadius = lenY(el, 'ry');
             }
 
             const style = {
@@ -6218,7 +6423,7 @@ export class UIEngine {
                           },
                       ]
                     : [],
-                opacity: op,
+                opacity,
                 blend_mode: blendMode,
                 fill_rule: fillRule,
                 corner_radius: cornerRadius,
@@ -6433,8 +6638,9 @@ export class UIEngine {
         };
 
         /** Helper: turn a list of child IDs into a group (or leave as-is for 0–1 children).
-         *  Removes child IDs from createdIds and pushes the group ID instead. */
-        const groupChildIds = (childIds: number[], name: string) => {
+         *  Removes child IDs from createdIds and pushes the group ID instead.
+         *  Returns the node now standing for the whole list, if there is any. */
+        const groupChildIds = (childIds: number[], name: string): number | undefined => {
             if (childIds.length > 1) {
                 const removeSet = new Set(childIds);
                 let write = 0;
@@ -6451,6 +6657,7 @@ export class UIEngine {
                     /* noop */
                 }
                 createdIds.push(groupId);
+                return groupId;
             } else if (childIds.length === 1 && name) {
                 try {
                     this.scene.engine!.set_node_name(childIds[0], name);
@@ -6458,6 +6665,7 @@ export class UIEngine {
                     /* noop */
                 }
             }
+            return childIds[0];
         };
 
         /** Compute a viewBox transform matrix for an element with viewBox/width/height/preserveAspectRatio. */
@@ -6471,8 +6679,8 @@ export class UIEngine {
             if (p.length < 4 || p[2] <= 0 || p[3] <= 0) return identityMatrix();
             // The viewport width/height can carry absolute units (Inkscape
             // exports e.g. width="210mm"); convert to user px for the viewBox fit.
-            const vpW = parseSvgLength(el.getAttribute('width'), 0);
-            const vpH = parseSvgLength(el.getAttribute('height'), 0);
+            const vpW = lenX(el, 'width');
+            const vpH = lenY(el, 'height');
             if (vpW > 0 && vpH > 0) {
                 const par = el.getAttribute('preserveAspectRatio');
                 return parsePreserveAspectRatio(par, p[0], p[1], p[2], p[3], vpW, vpH);
@@ -6533,6 +6741,200 @@ export class UIEngine {
             };
         };
 
+        /** Resolve filter="url(#id)" into blur/shadow/color-matrix effects.
+         *  ('rasterize' filters are handled up-front — see
+         *  rasterizeFilteredElements — so here we only apply natively-mappable
+         *  effect arrays.) */
+        const applyEffects = (id: number, el: Element) => {
+            const fx = this.parseFilterEffects(el, doc);
+            if (Array.isArray(fx) && fx.length) {
+                try {
+                    this.scene.engine!.set_node_effects(id, JSON.stringify(fx));
+                } catch {
+                    /* noop */
+                }
+            }
+        };
+
+        /** A path point with no curvature, at (x, y) under `mat`. */
+        const cornerAt = (mat: number[], x: number, y: number): SVGPathPoint => {
+            const [px, py] = transformPoint(mat, x, y);
+            return { x: px, y: py, cp1: [px, py], cp2: [px, py] };
+        };
+
+        /**
+         * Create the text nodes for a <text>.
+         *
+         * A text node here has one style and one starting point, so the content
+         * is split wherever either changes: each run of characters sharing them
+         * becomes a node. Lines stacked with `dy` under a common x — how a
+         * multi-line text is written, ours included — become one node again.
+         */
+        const importText = (
+            textEl: Element,
+            mat: number[],
+            inherited: InheritedStyles,
+        ): number[] => {
+            interface Run {
+                el: Element;
+                styles: InheritedStyles;
+                content: string;
+                /** Extra offset from the end of the run before. */
+                dx: number;
+            }
+            interface Line {
+                x: number;
+                y: number;
+                /** The distance below the line before, when set with `dy`. */
+                dy: number | null;
+                runs: Run[];
+            }
+            const lines: Line[] = [{ x: 0, y: 0, dy: null, runs: [] }];
+            const sizeOf = (styles: InheritedStyles) => Number(styles['font-size'] ?? 16);
+            const keepSpace = textEl.getAttribute('xml:space') === 'preserve';
+
+            /** A position may list one value per glyph; the first places the run. */
+            const position = (el: Element, name: string, fontSize: number): number | null => {
+                const first = el
+                    .getAttribute(name)
+                    ?.trim()
+                    .split(/[\s,]+/)[0];
+                if (!first) return null;
+                const percentBasis = name.endsWith('x') ? viewport.w : viewport.h;
+                const v = parseSvgLength(first, NaN, { fontSize, percentBasis });
+                return Number.isNaN(v) ? null : v;
+            };
+
+            const visit = (el: Element, parentStyles: InheritedStyles) => {
+                if (getStyleAttr(el, 'display', parseInlineStyle(el)) === 'none') return;
+                const styles = collectInheritedStyles(el, parentStyles);
+                const fontSize = sizeOf(styles);
+                const x = position(el, 'x', fontSize);
+                const y = position(el, 'y', fontSize);
+                const dy = position(el, 'dy', fontSize) ?? 0;
+                let dx = position(el, 'dx', fontSize) ?? 0;
+                const last = lines[lines.length - 1];
+                if (x !== null || y !== null || dy !== 0) {
+                    // Continuing at the current point, only lower: the x is
+                    // wherever the text before it ends.
+                    const end = last.x + last.runs.reduce((w, r) => w + r.dx + widthOf(r), 0);
+                    lines.push({
+                        x: (x ?? end) + dx,
+                        y: (y ?? last.y) + dy,
+                        dy: y === null && x !== null ? dy : null,
+                        runs: [],
+                    });
+                    dx = 0;
+                }
+                for (const child of Array.from(el.childNodes)) {
+                    if (child.nodeType === Node.TEXT_NODE) {
+                        const raw = child.textContent ?? '';
+                        const content = raw.replace(keepSpace ? /[\n\r\t]/g : /\s+/g, ' ');
+                        if (!content) continue;
+                        lines[lines.length - 1].runs.push({ el, styles, content, dx });
+                        dx = 0;
+                    } else if (
+                        child.nodeType === Node.ELEMENT_NODE &&
+                        ['tspan', 'textpath', 'a'].includes(
+                            (child as Element).localName.toLowerCase(),
+                        )
+                    ) {
+                        visit(child as Element, styles);
+                    }
+                }
+            };
+            const widthOf = (run: Run): number => this.measureImportedText(run.content, run.styles);
+            const sameTextStyle = (a: Run, b: Run) =>
+                a.el === b.el ||
+                INHERITABLE_ATTRS.every((k) => (a.styles[k] ?? null) === (b.styles[k] ?? null));
+
+            visit(textEl, inherited);
+
+            // Collapse white space across runs, and drop it at the ends of a line.
+            for (const line of lines) {
+                if (!keepSpace) {
+                    let spaceBefore = true;
+                    for (const run of line.runs) {
+                        if (spaceBefore) run.content = run.content.replace(/^ /, '');
+                        if (run.content) spaceBefore = run.content.endsWith(' ');
+                    }
+                    for (let i = line.runs.length - 1; i >= 0; i--) {
+                        const run = line.runs[i];
+                        run.content = run.content.replace(/ $/, '');
+                        if (run.content) break;
+                    }
+                }
+                line.runs = line.runs.filter((r) => r.content);
+                // Neighbours that look the same are one run.
+                for (let i = line.runs.length - 1; i > 0; i--) {
+                    const [prev, run] = [line.runs[i - 1], line.runs[i]];
+                    if (run.dx || !sameTextStyle(prev, run)) continue;
+                    prev.content += run.content;
+                    line.runs.splice(i, 1);
+                }
+            }
+
+            const ids: number[] = [];
+            const place = (
+                run: Run,
+                content: string,
+                x: number,
+                y: number,
+                align: number,
+                lh?: number,
+            ) => {
+                const id = this.scene.addText(0, 0, content, sizeOf(run.styles));
+                this.scene.setNodeTransform(id, composeMatrices(mat, translateMatrix(x, y)));
+                applyStyle(id, run.el, run.styles, undefined, 1, false);
+                this.applyImportedTextStyle(id, run.styles, align, lh);
+                createdIds.push(id);
+                ids.push(id);
+            };
+            const alignOf = (styles: InheritedStyles) =>
+                Math.max(0, ['start', 'middle', 'end'].indexOf(styles['text-anchor'] ?? 'start'));
+
+            for (let i = 0; i < lines.length; i++) {
+                const line = lines[i];
+                if (line.runs.length === 0) continue;
+                const first = line.runs[0];
+                if (line.runs.length === 1) {
+                    // Take in the lines stacked below, blank ones included.
+                    let content = first.content;
+                    let pitch = 0;
+                    let end = i;
+                    let blanks = '';
+                    for (let j = i + 1; j < lines.length; j++) {
+                        const next = lines[j];
+                        if (next.dy === null || next.dy <= 0 || next.x !== line.x) break;
+                        if (pitch && Math.abs(next.dy - pitch) > 0.01) break;
+                        if (next.runs.length > 1) break;
+                        if (next.runs[0] && !sameTextStyle(first, next.runs[0])) break;
+                        if (next.runs[0]?.dx) break;
+                        pitch = next.dy;
+                        blanks += '\n';
+                        if (next.runs.length === 0) continue;
+                        content += blanks + next.runs[0].content;
+                        blanks = '';
+                        end = j;
+                    }
+                    const lh = end > i ? pitch / sizeOf(first.styles) : undefined;
+                    place(first, content, line.x + first.dx, line.y, alignOf(first.styles), lh);
+                    i = end;
+                    continue;
+                }
+                // Several styles on one line: anchor the line as a whole, then
+                // set the runs end to end.
+                const total = line.runs.reduce((w, r) => w + r.dx + widthOf(r), 0);
+                let x = line.x - (total * alignOf(first.styles)) / 2;
+                for (const run of line.runs) {
+                    x += run.dx;
+                    place(run, run.content, x, line.y, 0);
+                    x += widthOf(run);
+                }
+            }
+            return ids;
+        };
+
         const processElement = (
             el: Element,
             parentMat: number[],
@@ -6578,8 +6980,8 @@ export class UIEngine {
             // here — the child-visibility path only covers leaf shapes). Our own
             // exporter also wraps every hidden node in `<g display="none">`, so
             // honoring this is what makes hidden state survive a round-trip.
-            const _ownInline = parseInlineStyle(el);
-            if ((el.getAttribute('display') || _ownInline.display) === 'none') return;
+            const ownInline = parseInlineStyle(el);
+            if (getStyleAttr(el, 'display', ownInline) === 'none') return;
 
             // A filter that is empty or references an invalid target makes the
             // element (and its subtree) not render at all (SVG semantics).
@@ -6639,7 +7041,10 @@ export class UIEngine {
             // [mask..., content...] with the mask at the bottom. clipPath
             // shapes are opaque, so alpha-masking reproduces clipping.
             if (!suppressMask) {
-                const ref = el.getAttribute('mask') || el.getAttribute('clip-path');
+                const isRef = (v: string | null) => (v && v !== 'none' ? v : null);
+                const ref =
+                    isRef(getStyleAttr(el, 'mask', ownInline)) ??
+                    isRef(getStyleAttr(el, 'clip-path', ownInline));
                 const refMatch = ref?.match(/url\(\s*['"]?#([^'")\s]+)['"]?\s*\)/);
                 const defEl = refMatch ? doc.getElementById(refMatch[1]) : null;
                 const defTag = defEl?.tagName.toLowerCase();
@@ -6656,9 +7061,8 @@ export class UIEngine {
                         // <clipPath> only accepts basic shapes / text / use
                         // (image, switch, symbol, … are invalid clip children).
                         const dcInline = parseInlineStyle(dc);
-                        if ((dc.getAttribute('display') || dcInline.display) === 'none') continue;
-                        if ((dc.getAttribute('visibility') || dcInline.visibility) === 'hidden')
-                            continue;
+                        if (getStyleAttr(dc, 'display', dcInline) === 'none') continue;
+                        if (getStyleAttr(dc, 'visibility', dcInline) === 'hidden') continue;
                         if (
                             defTag === 'clippath' &&
                             !CLIP_CHILD_TAGS.has((dc.localName || dc.tagName).toLowerCase())
@@ -6789,11 +7193,52 @@ export class UIEngine {
             // Merge this element's styles on top of inherited ones
             const mergedStyles = collectInheritedStyles(el, inherited);
 
-            // Handle <g> groups — recurse into children
-            if (tag === 'g') {
+            // One of our own shapes with several fills or strokes: SVG has one of
+            // each per element, so it was written as a stack of copies.
+            if (tag === 'g' && el.getAttribute('data-dadaki-role') === PAINT_STACK_ROLE) {
+                const ids: number[] = [];
+                const layers: { style: NodeStyle; align: string | null }[] = [];
+                for (const child of el.children) {
+                    const from = createdIds.length;
+                    // The clip or mask on a layer only expresses its alignment.
+                    processElement(child, composedMat, mergedStyles, useRefStack, true);
+                    for (const id of createdIds.slice(from)) {
+                        const style = this.scene.getNodeStyle(id);
+                        if (!style) continue;
+                        ids.push(id);
+                        layers.push({ style, align: child.getAttribute('data-dadaki-align') });
+                    }
+                }
+                if (ids.length === 0) return;
+                const strokes = layers.flatMap(({ style, align }) =>
+                    (style.strokes ?? []).map((s) =>
+                        align ? { ...s, width: s.width / 2, alignment: align } : s,
+                    ),
+                );
+                const merged = {
+                    ...layers[0].style,
+                    fills: layers.flatMap(({ style }) => style.fills ?? []),
+                    strokes,
+                };
+                this.scene.setNodeStyleNoHistory(ids[0], JSON.stringify(merged));
+                for (const id of ids.slice(1)) {
+                    this.scene.removeNode(id);
+                    createdIds.splice(createdIds.indexOf(id), 1);
+                }
+                applyContainerStyle(el, ids[0]);
+                applyEffects(ids[0], el);
+                return;
+            }
+
+            // Handle <g> groups — recurse into children. A link is one too.
+            if (tag === 'g' || tag === 'a') {
                 const childIds = processChildren(el, composedMat, mergedStyles, useRefStack);
-                const groupName = el.getAttribute('id') || el.getAttribute('class') || 'Group';
-                groupChildIds(childIds, groupName);
+                const groupName =
+                    el.getAttribute('id') ||
+                    el.getAttribute('class') ||
+                    // A lone child stands in for the group and keeps its own name.
+                    (childIds.length < 2 ? '' : tag === 'a' ? 'Link' : 'Group');
+                applyContainerStyle(el, groupChildIds(childIds, groupName));
                 return;
             }
 
@@ -6876,8 +7321,9 @@ export class UIEngine {
                         /* noop */
                     }
                     createdIds.push(groupId);
+                    applyContainerStyle(el, groupId);
                 } else {
-                    groupChildIds(childIds, groupName);
+                    applyContainerStyle(el, groupChildIds(childIds, groupName));
                 }
                 return;
             }
@@ -6887,7 +7333,9 @@ export class UIEngine {
                 const nonRenderable = new Set(['foreignobject', 'desc', 'title', 'metadata']);
                 for (const child of el.children) {
                     if (!nonRenderable.has(child.tagName.toLowerCase())) {
+                        const from = createdIds.length;
                         processElement(child, composedMat, mergedStyles, useRefStack);
+                        applyContainerStyle(el, groupChildIds(createdIds.slice(from), ''));
                         return; // only first renderable child
                     }
                 }
@@ -6907,8 +7355,8 @@ export class UIEngine {
 
                     const refEl = doc.getElementById(refId);
                     if (refEl) {
-                        const useX = parseFloat(el.getAttribute('x') || '0');
-                        const useY = parseFloat(el.getAttribute('y') || '0');
+                        const useX = lenX(el, 'x');
+                        const useY = lenY(el, 'y');
                         const useMat =
                             useX !== 0 || useY !== 0
                                 ? composeMatrices(composedMat, translateMatrix(useX, useY))
@@ -6956,10 +7404,14 @@ export class UIEngine {
                             const childIds = processChildren(refEl, symMat, symStyles, newStack);
                             const groupName =
                                 refEl.getAttribute('id') || el.getAttribute('id') || 'Symbol';
-                            groupChildIds(childIds, groupName);
+                            const id = groupChildIds(childIds, groupName);
+                            applyContainerStyle(refEl, id);
+                            applyContainerStyle(el, id);
                         } else {
                             // Regular element reference (<g>, <rect>, etc.)
+                            const from = createdIds.length;
                             processElement(refEl, useMat, mergedStyles, newStack);
+                            applyContainerStyle(el, groupChildIds(createdIds.slice(from), ''));
                         }
                     }
                 }
@@ -6975,22 +7427,55 @@ export class UIEngine {
             // composed space, so userToLocal = composedMat and the bbox is the
             // baked bbox. See resolveGradient / GradientGeo.
             let gradientGeo: GradientGeo | undefined;
+            let strokeScale = 1;
 
+            /**
+             * Create a path node from geometry in the element's user space. A
+             * plain move or uniform scale is baked into the points, so the node
+             * is as simple as one drawn here. Anything else stays on the node:
+             * baking it would lose what the stroke and an objectBoundingBox
+             * gradient look like under a rotation, skew or uneven scale.
+             */
+            const addShapePath = (subpathsIn: (mat: number[]) => SVGSubpath[]) => {
+                const [a, b, , c, d] = composedMat;
+                const eps = 1e-6 * Math.abs(a);
+                const bake =
+                    a > 0 && Math.abs(b) <= eps && Math.abs(c) <= eps && Math.abs(a - d) <= eps;
+                const mat = bake ? composedMat : identityMatrix();
+                const subpaths = subpathsIn(mat);
+                if (subpaths.length === 0) return;
+                nodeId = this.scene.addPath(JSON.stringify(subpaths));
+                const offset = this.scene.getTransform(nodeId).slice();
+                gradientGeo = bakedGradientGeo(subpaths, mat, offset);
+                if (bake) {
+                    strokeScale = a;
+                } else {
+                    this.scene.setNodeTransform(
+                        nodeId,
+                        composeMatrices(composedMat, translateMatrix(offset[2], offset[5])),
+                    );
+                }
+            };
+
+            // A shape with no extent isn't drawn — a missing size is zero.
             if (tag === 'rect') {
-                const x = parseSvgLength(el.getAttribute('x'), 0);
-                const y = parseSvgLength(el.getAttribute('y'), 0);
-                const w = parseSvgLength(el.getAttribute('width'), 100);
-                const h = parseSvgLength(el.getAttribute('height'), 100);
+                const x = lenX(el, 'x');
+                const y = lenY(el, 'y');
+                const w = lenX(el, 'width');
+                const h = lenY(el, 'height');
+                if (!(w > 0 && h > 0)) return;
                 // Create at origin, then set full transform (origin offset baked into matrix)
                 nodeId = this.scene.addRect(0, 0, w, h);
                 const offsetMat = composeMatrices(composedMat, translateMatrix(x, y));
                 this.scene.setNodeTransform(nodeId, offsetMat);
                 gradientGeo = { bx: 0, by: 0, bw: w, bh: h, userToLocal: translateMatrix(-x, -y) };
             } else if (tag === 'ellipse') {
-                const cx = parseSvgLength(el.getAttribute('cx'), 0);
-                const cy = parseSvgLength(el.getAttribute('cy'), 0);
-                const rx = parseSvgLength(el.getAttribute('rx'), 50);
-                const ry = parseSvgLength(el.getAttribute('ry'), 50);
+                const cx = lenX(el, 'cx');
+                const cy = lenY(el, 'cy');
+                // Either radius defaults to the other.
+                const rx = lenX(el, 'rx', lenY(el, 'ry'));
+                const ry = lenY(el, 'ry', rx);
+                if (!(rx > 0 && ry > 0)) return;
                 // Create at origin, then set full transform (center offset baked into matrix)
                 nodeId = this.scene.addEllipse(0, 0, rx, ry);
                 const offsetMat = composeMatrices(composedMat, translateMatrix(cx, cy));
@@ -7003,9 +7488,12 @@ export class UIEngine {
                     userToLocal: translateMatrix(-cx, -cy),
                 };
             } else if (tag === 'circle') {
-                const cx = parseSvgLength(el.getAttribute('cx'), 0);
-                const cy = parseSvgLength(el.getAttribute('cy'), 0);
-                const r = parseSvgLength(el.getAttribute('r'), 50);
+                const cx = lenX(el, 'cx');
+                const cy = lenY(el, 'cy');
+                const r = parseSvgLength(el.getAttribute('r'), 0, {
+                    percentBasis: Math.hypot(viewport.w, viewport.h) / Math.SQRT2,
+                });
+                if (!(r > 0)) return;
                 nodeId = this.scene.addEllipse(0, 0, r, r);
                 const offsetMat = composeMatrices(composedMat, translateMatrix(cx, cy));
                 this.scene.setNodeTransform(nodeId, offsetMat);
@@ -7017,127 +7505,39 @@ export class UIEngine {
                     userToLocal: translateMatrix(-cx, -cy),
                 };
             } else if (tag === 'text') {
-                // Resolve font-size through the CSS cascade. em/% are relative to
-                // the inherited (parent) font-size; absolute units (pt, mm, …)
-                // convert to user px.
-                const inlineStyles = parseInlineStyle(el);
-                // em/% on font-size are relative to the INHERITED (parent)
-                // font-size — the `inherited` context, NOT mergedStyles (which
-                // already folds in this element's own font-size).
-                const parentFs = parseSvgLength(inherited['font-size'], 16);
-                const fontSize = parseSvgLength(
-                    resolveAttr(el, 'font-size', inlineStyles, mergedStyles, '24'),
-                    24,
-                    { fontSize: parentFs, percentBasis: parentFs },
+                const ids = importText(el, composedMat, inherited);
+                const id = groupChildIds(
+                    ids,
+                    el.getAttribute('id') || el.getAttribute('class') || (ids[1] ? 'Text' : ''),
                 );
-                const textX = parseSvgLength(el.getAttribute('x'), 0, { fontSize });
-                const textY = parseSvgLength(el.getAttribute('y'), 0, { fontSize });
-
-                // Check for <tspan> children
-                const tspans = el.querySelectorAll('tspan');
-                if (tspans.length > 0) {
-                    const tspanIds: number[] = [];
-                    for (const tspan of tspans) {
-                        const tspanInline = parseInlineStyle(tspan);
-                        const tspanStyles = collectInheritedStyles(tspan, mergedStyles);
-                        const tx = parseSvgLength(tspan.getAttribute('x'), textX, { fontSize });
-                        const ty = parseSvgLength(tspan.getAttribute('y'), textY, { fontSize });
-                        const tfs = parseSvgLength(
-                            resolveAttr(
-                                tspan,
-                                'font-size',
-                                tspanInline,
-                                tspanStyles,
-                                String(fontSize),
-                            ),
-                            fontSize,
-                            { fontSize, percentBasis: fontSize },
-                        );
-                        const content = tspan.textContent?.trim() || '';
-                        if (!content) continue;
-                        const tid = this.scene.addText(0, 0, content, tfs);
-                        const tMat = composeMatrices(composedMat, translateMatrix(tx, ty));
-                        this.scene.setNodeTransform(tid, tMat);
-                        applyStyle(tid, tspan, tspanStyles);
-                        this.applyTextStyleFromEl(tid, tspan, tspanInline, tspanStyles);
-                        createdIds.push(tid);
-                        tspanIds.push(tid);
-                    }
-                    // Group multiple tspan nodes
-                    if (tspanIds.length > 1) {
-                        const groupName = el.getAttribute('id') || 'Text';
-                        groupChildIds(tspanIds, groupName);
-                    } else if (tspanIds.length === 1) {
-                        const elName = el.getAttribute('id') || el.getAttribute('class');
-                        if (elName) {
-                            try {
-                                this.scene.engine!.set_node_name(tspanIds[0], elName);
-                            } catch {
-                                /* noop */
-                            }
-                        }
-                    }
-                    return; // tspan IDs already added to createdIds
-                }
-
-                // No tspan — use textContent directly
-                const content = el.textContent?.trim() || 'Text';
-                nodeId = this.scene.addText(0, 0, content, fontSize);
-                const offsetMat = composeMatrices(composedMat, translateMatrix(textX, textY));
-                this.scene.setNodeTransform(nodeId, offsetMat);
-                this.applyTextStyleFromEl(nodeId, el, inlineStyles, mergedStyles);
+                applyContainerStyle(el, id);
+                for (const textId of ids) applyEffects(textId, el);
+                return;
             } else if (tag === 'line') {
-                const x1 = parseSvgLength(el.getAttribute('x1'), 0);
-                const y1 = parseSvgLength(el.getAttribute('y1'), 0);
-                const x2 = parseSvgLength(el.getAttribute('x2'), 100);
-                const y2 = parseSvgLength(el.getAttribute('y2'), 100);
-                // Bake transform into point coordinates
-                const [tx1, ty1] = transformPoint(composedMat, x1, y1);
-                const [tx2, ty2] = transformPoint(composedMat, x2, y2);
-                const points = [
-                    { x: tx1, y: ty1, cp1: [tx1, ty1], cp2: [tx1, ty1] },
-                    { x: tx2, y: ty2, cp1: [tx2, ty2], cp2: [tx2, ty2] },
-                ];
-                const subpaths = [{ points, closed: false }];
-                nodeId = this.scene.addPath(JSON.stringify(subpaths));
-                gradientGeo = bakedGradientGeo(
-                    subpaths,
-                    composedMat,
-                    this.scene.getTransform(nodeId),
-                );
+                const x1 = lenX(el, 'x1');
+                const y1 = lenY(el, 'y1');
+                const x2 = lenX(el, 'x2');
+                const y2 = lenY(el, 'y2');
+                addShapePath((mat) => [
+                    {
+                        points: [cornerAt(mat, x1, y1), cornerAt(mat, x2, y2)],
+                        closed: false,
+                    },
+                ]);
             } else if (tag === 'polygon' || tag === 'polyline') {
-                const pointsStr = el.getAttribute('points') || '';
-                const coords = pointsStr
-                    .trim()
-                    .split(/[\s,]+/)
-                    .map(Number);
-                const pts = [];
-                for (let i = 0; i < coords.length - 1; i += 2) {
-                    // Bake transform into point coordinates
-                    const [px, py] = transformPoint(composedMat, coords[i], coords[i + 1]);
-                    pts.push({ x: px, y: py, cp1: [px, py], cp2: [px, py] });
-                }
-                if (pts.length >= 2) {
-                    const subpaths = [{ points: pts, closed: tag === 'polygon' }];
-                    nodeId = this.scene.addPath(JSON.stringify(subpaths));
-                    gradientGeo = bakedGradientGeo(
-                        subpaths,
-                        composedMat,
-                        this.scene.getTransform(nodeId),
-                    );
+                const coords = tokenizeSVGNumbers(el.getAttribute('points') || '');
+                if (coords.length >= 4) {
+                    addShapePath((mat) => {
+                        const points = [];
+                        for (let i = 0; i < coords.length - 1; i += 2) {
+                            points.push(cornerAt(mat, coords[i], coords[i + 1]));
+                        }
+                        return [{ points, closed: tag === 'polygon' }];
+                    });
                 }
             } else if (tag === 'path') {
                 const d = el.getAttribute('d') || '';
-                // Parse path at origin, then bake the composed transform into coordinates
-                const subpaths = this.parseSVGPathDWithMatrix(d, composedMat);
-                if (subpaths.length > 0) {
-                    nodeId = this.scene.addPath(JSON.stringify(subpaths));
-                    gradientGeo = bakedGradientGeo(
-                        subpaths,
-                        composedMat,
-                        this.scene.getTransform(nodeId),
-                    );
-                }
+                addShapePath((mat) => this.parseSVGPathDWithMatrix(d, mat));
             } else if (tag === 'image') {
                 // `image-rendering` is an inherited presentation attribute, so
                 // it may be declared on an ancestor rather than the element —
@@ -7176,17 +7576,14 @@ export class UIEngine {
                         el.getAttribute('href') ||
                         el.getAttributeNS('http://www.w3.org/1999/xlink', 'href') ||
                         '';
-                    const ix = parseSvgLength(el.getAttribute('x'), 0);
-                    const iy = parseSvgLength(el.getAttribute('y'), 0);
-                    const iw = parseSvgLength(el.getAttribute('width'), 0) || 100;
-                    const ih = parseSvgLength(el.getAttribute('height'), 0) || 100;
-                    const m = href.match(/^data:([^;,]*)(;base64)?,(.*)$/s);
-                    if (m?.[2]) {
-                        const mime = m[1] || 'image/png';
+                    const ix = lenX(el, 'x');
+                    const iy = lenY(el, 'y');
+                    const iw = lenX(el, 'width') || 100;
+                    const ih = lenY(el, 'height') || 100;
+                    const parsed = this.parseImageDataUri(href);
+                    if (parsed) {
+                        const { bytes, mime } = parsed;
                         try {
-                            const binStr = atob(m[3]);
-                            const bytes = new Uint8Array(binStr.length);
-                            for (let i = 0; i < binStr.length; i++) bytes[i] = binStr.charCodeAt(i);
                             const imageId = this.scene.engine!.register_image(bytes, mime);
                             nodeId = this.scene.engine!.add_image(0, 0, iw, ih, imageId);
                             this.scene.setNodeTransform(
@@ -7216,7 +7613,7 @@ export class UIEngine {
             }
 
             if (nodeId !== null) {
-                applyStyle(nodeId, el, mergedStyles, gradientGeo);
+                applyStyle(nodeId, el, mergedStyles, gradientGeo, strokeScale);
                 // Set name from id attribute if present
                 const elName = el.getAttribute('id') || el.getAttribute('class');
                 if (elName) {
@@ -7226,17 +7623,7 @@ export class UIEngine {
                         /* noop */
                     }
                 }
-                // Effects: resolve filter="url(#id)" into blur/shadow/color-matrix.
-                // ('rasterize' filters are handled up-front — see below — so here
-                // we only apply natively-mappable effect arrays.)
-                const fx = this.parseFilterEffects(el, doc);
-                if (Array.isArray(fx) && fx.length) {
-                    try {
-                        this.scene.engine!.set_node_effects(nodeId, JSON.stringify(fx));
-                    } catch {
-                        /* noop */
-                    }
-                }
+                applyEffects(nodeId, el);
                 createdIds.push(nodeId);
 
                 // Markers (arrowheads etc.): bake marker shapes at the vertices.
@@ -7259,11 +7646,13 @@ export class UIEngine {
             } catch {
                 /* noop */
             }
+            applyContainerStyle(svg, importGroupId);
             // Select the import group
             this.scene.engine!.clear_selection();
             this.scene.selectNode(importGroupId, false);
         } else if (createdIds.length === 1) {
             // Single element — just select it
+            applyContainerStyle(svg, createdIds[0]);
             this.scene.engine!.clear_selection();
             this.scene.selectNode(createdIds[0], false);
         }
@@ -7273,18 +7662,30 @@ export class UIEngine {
         this.syncWithSelection();
     }
 
-    /** Apply font-weight / font-style / letter-spacing from an SVG text element
-     *  (or tspan) to a created text node. Resolves attribute → inline style →
-     *  inherited cascade. */
-    private applyTextStyleFromEl(
+    /** Rough width of an imported text run, to place the run after it. The font
+     *  itself may still be loading. */
+    private measureImportedText(content: string, styles: Record<string, string | null>): number {
+        const fontSize = Number(styles['font-size'] ?? 16);
+        const spacing = parseSvgLength(styles['letter-spacing'], 0, { fontSize });
+        this.measureContext ??= document.createElement('canvas').getContext('2d');
+        const ctx = this.measureContext;
+        if (!ctx) return content.length * (fontSize * 0.55 + spacing);
+        const style = styles['font-style'] ?? 'normal';
+        const weight = styles['font-weight'] ?? 'normal';
+        ctx.font = `${style} ${weight} ${fontSize}px ${styles['font-family'] || 'sans-serif'}`;
+        return ctx.measureText(content).width + content.length * spacing;
+    }
+    private measureContext: CanvasRenderingContext2D | null = null;
+
+    /** Apply the font properties of an SVG text run, from its resolved styles,
+     *  to a created text node. */
+    private applyImportedTextStyle(
         nodeId: number,
-        el: Element,
-        inline: Record<string, string>,
-        inherited: unknown,
+        styles: Record<string, string | null>,
+        align: number,
+        lineHeight?: number,
     ) {
-        const inh = inherited as Record<string, string> | undefined;
-        const get = (name: string): string | null =>
-            el.getAttribute(name) ?? inline[name] ?? inh?.[name] ?? null;
+        const get = (name: string): string | null => styles[name] ?? null;
 
         let weight = 400;
         const fw = get('font-weight');
@@ -7298,12 +7699,9 @@ export class UIEngine {
         }
         const fs = get('font-style');
         const italic = fs === 'italic' || fs === 'oblique';
-        let ls = 0;
-        const lsRaw = get('letter-spacing');
-        if (lsRaw && lsRaw !== 'normal') {
-            const n = parseFloat(lsRaw);
-            if (!Number.isNaN(n)) ls = n;
-        }
+        const ls = parseSvgLength(get('letter-spacing'), 0, {
+            fontSize: Number(styles['font-size'] ?? 16),
+        });
 
         if (weight !== 400 || italic || ls !== 0) {
             try {
@@ -7313,31 +7711,38 @@ export class UIEngine {
             }
         }
 
-        // font-family. `get` already walks own attribute → inline style →
-        // inherited, so a family declared once on the root <svg> reaches every
-        // <text> under it. A CSS font stack ("Helvetica", Arial, sans-serif)
-        // resolves to its first real family; generic keywords are left unset so
-        // the renderer's own default applies (and so we never ask the font CDN
-        // for "sans-serif").
+        // font-family inherits, so a family declared once on the root <svg>
+        // reaches every <text> under it. A CSS font stack ("Helvetica", Arial,
+        // sans-serif) resolves to its first real family; generic keywords are
+        // left unset so the renderer's own default applies (and so we never ask
+        // the font CDN for "sans-serif").
         const family = firstRealFontFamily(get('font-family'));
-        if (family) {
-            try {
-                const t = this.scene.getNodeGeometry(nodeId)?.Text;
-                // Preserve alignment/line-height — this setter carries all three.
-                this.scene.engine!.set_text_properties(
-                    nodeId,
-                    family,
-                    t?.text_align ?? 0,
-                    t?.line_height ?? 1.2,
-                );
-                // Start fetching the face now rather than on first paint, so a
-                // render or export that follows the import isn't racing the
-                // network and silently rasterising a fallback.
+        // A bare number is a multiple of the font size; "125%" or "30px" is a
+        // length, and `normal` is ours to choose.
+        const cssLineHeight = (value: string): number => {
+            if (/^\s*[\d.]+\s*$/.test(value)) return parseFloat(value);
+            const fontSize = Number(styles['font-size'] ?? 16);
+            return parseSvgLength(value, 0, { fontSize, percentBasis: fontSize }) / fontSize;
+        };
+        const lh = lineHeight ?? cssLineHeight(get('line-height') ?? '');
+        if (!family && !align && !(lh > 0)) return;
+        try {
+            const t = this.scene.getNodeGeometry(nodeId)?.Text;
+            this.scene.engine!.set_text_properties(
+                nodeId,
+                family || (t?.font_family ?? ''),
+                align,
+                lh > 0 ? lh : (t?.line_height ?? 1.2),
+            );
+            // Start fetching the face now rather than on first paint, so a
+            // render or export that follows the import isn't racing the
+            // network and silently rasterising a fallback.
+            if (family) {
                 ensureFontCSS(family);
                 void loadGoogleFontData(family);
-            } catch {
-                /* noop */
             }
+        } catch {
+            /* noop */
         }
     }
 
@@ -7727,7 +8132,7 @@ export class UIEngine {
             } else {
                 const row = document.createElement('div');
                 row.className = 'context-menu-item';
-                row.innerHTML = `<span>${item.label}</span><span class="context-menu-shortcut">${item.shortcut}</span>`;
+                row.innerHTML = `<span>${escapeHtml(item.label)}</span><span class="context-menu-shortcut">${escapeHtml(item.shortcut)}</span>`;
                 row.addEventListener('click', () => {
                     this._contextMenuCallback?.(item.action);
                 });

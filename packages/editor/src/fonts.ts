@@ -68,7 +68,9 @@ function facePlan(meta: FontMeta | undefined): FacePlan {
  * as a family publishes some faces but not others.
  */
 export interface FontFaces {
-    regular: ArrayBuffer;
+    /** Null when a document embedded only some other face and this one has not
+     *  been fetched (yet). */
+    regular: ArrayBuffer | null;
     bold: ArrayBuffer | null;
     italic: ArrayBuffer | null;
     boldItalic: ArrayBuffer | null;
@@ -85,18 +87,50 @@ function fontsourceId(fontFamily: string): string {
 /** Set of fonts currently being loaded (to avoid duplicate fetches). */
 const loadingFonts = new Set<string>();
 
-/** Families the CDN has no face for — remembered so they aren't retried. */
-const failedFonts = new Set<string>();
+/** Families with nothing left to ask the CDN for: every face it publishes is
+ *  cached, or was answered with a real 404. An entry in `fontDataCache` alone
+ *  does not mean that — a document may have embedded one face of four. */
+const settledFonts = new Set<string>();
+
+/** Families whose last fetch failed for a reason that can pass (offline, a 5xx):
+ *  how often in a row, and when they may be asked for again. The renderer asks
+ *  on every frame it records, so without a pause an offline session would issue
+ *  a burst of requests per frame. */
+const retryAfter = new Map<string, { failures: number; at: number }>();
+const RETRY_BASE_MS = 2_000;
+const RETRY_MAX_MS = 60_000;
 
 /** Callbacks to invoke when a font finishes loading. */
-const fontLoadCallbacks: Array<() => void> = [];
+const fontLoadCallbacks = new Set<() => void>();
+
+function notifyFontsChanged() {
+    for (const cb of [...fontLoadCallbacks]) cb();
+}
+
+// Back online: whatever failed may load now, so drop the pauses and have the
+// listeners redraw — drawing is what asks for a missing face.
+if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+    window.addEventListener('online', () => {
+        if (retryAfter.size === 0) return;
+        retryAfter.clear();
+        notifyFontsChanged();
+    });
+}
+
+function faceSlot(weight: number, italic: boolean): keyof FontFaces {
+    if (weight >= 600) return italic ? 'boldItalic' : 'bold';
+    return italic ? 'italic' : 'regular';
+}
 
 /**
  * Register a callback that fires whenever a new font finishes loading.
- * The renderer uses this to trigger a repaint.
+ * The renderer uses this to trigger a repaint. Returns the unsubscribe.
  */
-export function onFontLoaded(cb: () => void) {
-    fontLoadCallbacks.push(cb);
+export function onFontLoaded(cb: () => void): () => void {
+    fontLoadCallbacks.add(cb);
+    return () => {
+        fontLoadCallbacks.delete(cb);
+    };
 }
 
 /**
@@ -162,92 +196,145 @@ export function ensurePreviewFace(fontFamily: string): void {
     }
 }
 
+/** One face request: its bytes, or why there are none. `absent` is the CDN
+ *  saying the face does not exist; `failed` is anything that may pass. */
+type FaceResult = ArrayBuffer | 'absent' | 'failed';
+
 /**
- * Load a Google Font's binary data (for CanvasKit registration).
- * Fetches the CSS, extracts the font file URL, downloads it.
- * Returns the ArrayBuffer, or null if loading fails.
+ * Load a Google Font's binary data (for CanvasKit registration): every face the
+ * family publishes that is not cached already. Faces a document embedded stay
+ * as they are; only the missing ones are fetched.
+ * Returns the regular face, or null if there is none (or a load is in flight).
  */
 export async function loadGoogleFontData(fontFamily: string): Promise<ArrayBuffer | null> {
-    if (fontDataCache.has(fontFamily)) return fontDataCache.get(fontFamily)!.regular;
-    if (loadingFonts.has(fontFamily)) return null; // already in progress
+    const cachedRegular = () => fontDataCache.get(fontFamily)?.regular ?? null;
     // A family the CDN doesn't have must be remembered as absent. The renderer
     // asks for any unloaded family of every text node it draws, so without this
     // a document naming an unavailable font re-issues a failing request on
     // EVERY frame, forever.
-    if (failedFonts.has(fontFamily)) return null;
+    if (settledFonts.has(fontFamily)) return cachedRegular();
+    if (loadingFonts.has(fontFamily)) return null; // already in progress
+    const retry = retryAfter.get(fontFamily);
+    if (retry && Date.now() < retry.at) return cachedRegular();
 
     loadingFonts.add(fontFamily);
     ensureFontCSS(fontFamily); // still needed for the HTML edit overlay (woff2 is fine there)
 
-    try {
-        // Fetch raw TTFs, NOT the Google Fonts CSS: for a modern browser
-        // User-Agent that CSS resolves to woff2, which CanvasKit/FreeType can't
-        // decode (renders tofu). The fontsource CDN serves plain TTF that
-        // CanvasKit registers correctly.
-        const id = fontsourceId(fontFamily);
-        const plan = facePlan(lookupFont(fontFamily));
-        const url = (w: number, style: 'normal' | 'italic') =>
-            `https://cdn.jsdelivr.net/fontsource/fonts/${id}@latest/${plan.subset}-${w}-${style}.ttf`;
-        const fetchTtf = async (
-            w: number | null,
-            style: 'normal' | 'italic',
-        ): Promise<ArrayBuffer | null> => {
-            if (w === null) return null;
-            try {
-                const resp = await fetch(url(w, style));
-                return resp.ok ? await resp.arrayBuffer() : null;
-            } catch {
-                return null;
-            }
-        };
-        // Italic faces are fetched too: the renderer asks the paragraph API for
-        // a slant, and without an italic face registered there is nothing for
-        // it to select, so `italic: true` silently renders upright. Not every
-        // family publishes one (Bebas Neue, for instance), hence the nulls.
-        //
-        // An italic-only family (Molle) has no upright face to fetch at all, so
-        // its italic IS its regular — otherwise it would fail as unavailable.
-        const upright = plan.italicOnly ? 'italic' : 'normal';
-        const [regular, bold, italic, boldItalic] = await Promise.all([
-            fetchTtf(plan.regular, upright),
-            fetchTtf(plan.bold, upright),
-            fetchTtf(plan.italic ? plan.regular : null, 'italic'),
-            fetchTtf(plan.italic ? plan.bold : null, 'italic'),
-        ]);
-        if (!regular) throw new Error('no TTF for regular weight');
+    // Fetch raw TTFs, NOT the Google Fonts CSS: for a modern browser
+    // User-Agent that CSS resolves to woff2, which CanvasKit/FreeType can't
+    // decode (renders tofu). The fontsource CDN serves plain TTF that
+    // CanvasKit registers correctly.
+    const id = fontsourceId(fontFamily);
+    const plan = facePlan(lookupFont(fontFamily));
+    const have = fontDataCache.get(fontFamily);
+    const url = (w: number, style: 'normal' | 'italic') =>
+        `https://cdn.jsdelivr.net/fontsource/fonts/${id}@latest/${plan.subset}-${w}-${style}.ttf`;
+    const fetchTtf = async (
+        slot: keyof FontFaces,
+        w: number | null,
+        style: 'normal' | 'italic',
+    ): Promise<FaceResult> => {
+        if (w === null || have?.[slot]) return 'absent'; // nothing to fetch
+        try {
+            const resp = await fetch(url(w, style));
+            if (resp.ok) return await resp.arrayBuffer();
+            return resp.status === 404 || resp.status === 410 ? 'absent' : 'failed';
+        } catch {
+            return 'failed';
+        }
+    };
+    // Italic faces are fetched too: the renderer asks the paragraph API for
+    // a slant, and without an italic face registered there is nothing for
+    // it to select, so `italic: true` silently renders upright. Not every
+    // family publishes one (Bebas Neue, for instance), hence the nulls.
+    //
+    // An italic-only family (Molle) has no upright face to fetch at all, so
+    // its italic IS its regular — otherwise it would fail as unavailable.
+    const upright = plan.italicOnly ? 'italic' : 'normal';
+    const slots: (keyof FontFaces)[] = ['regular', 'bold', 'italic', 'boldItalic'];
+    const results = await Promise.all([
+        fetchTtf('regular', plan.regular, upright),
+        fetchTtf('bold', plan.bold, upright),
+        fetchTtf('italic', plan.italic ? plan.regular : null, 'italic'),
+        fetchTtf('boldItalic', plan.italic ? plan.bold : null, 'italic'),
+    ]);
+    loadingFonts.delete(fontFamily);
 
-        fontDataCache.set(fontFamily, { regular, bold, italic, boldItalic });
-        loadingFonts.delete(fontFamily);
+    // Read the entry again: a document opened during the fetch may have
+    // embedded faces of this family, and those win.
+    const faces = fontDataCache.get(fontFamily) ?? emptyFaces();
+    let added = false;
+    results.forEach((result, i) => {
+        if (typeof result === 'string' || faces[slots[i]]) return;
+        faces[slots[i]] = result;
+        added = true;
+    });
+    if (added) fontDataCache.set(fontFamily, faces);
 
-        // Notify listeners (renderer repaints)
-        for (const cb of fontLoadCallbacks) cb();
-
-        return regular;
-    } catch (err) {
-        console.warn(`[fonts] Failed to load "${fontFamily}":`, err);
-        loadingFonts.delete(fontFamily);
-        failedFonts.add(fontFamily);
-        return null;
+    if (results.includes('failed')) {
+        const failures = (retry?.failures ?? 0) + 1;
+        const wait = Math.min(RETRY_MAX_MS, RETRY_BASE_MS * 2 ** (failures - 1));
+        retryAfter.set(fontFamily, { failures, at: Date.now() + wait });
+        console.warn(`[fonts] Could not reach the CDN for "${fontFamily}"; will retry`);
+    } else {
+        retryAfter.delete(fontFamily);
+        settledFonts.add(fontFamily);
+        if (!fontDataCache.has(fontFamily)) {
+            console.warn(`[fonts] The CDN has no "${fontFamily}"`);
+        }
     }
+
+    // Notify listeners (renderer repaints)
+    if (added) notifyFontsChanged();
+    return cachedRegular();
+}
+
+function emptyFaces(): FontFaces {
+    return { regular: null, bold: null, italic: null, boldItalic: null };
+}
+
+/** A CanvasKit font provider plus the faces already registered with it. */
+export interface FontProviderState {
+    provider: ReturnType<CanvasKit['TypefaceFontProvider']['Make']>;
+    registered: Map<string, ArrayBuffer>;
 }
 
 /**
- * Build a CanvasKit TypefaceFontProvider with all currently loaded fonts.
- * Returns null if no custom fonts have been loaded yet.
+ * Bring a TypefaceFontProvider up to date with every loaded face, starting one
+ * when `state` is null. Returns null if no fonts have been loaded yet.
+ *
+ * New faces are ADDED to the provider in hand. `registerFont` creates a native
+ * typeface (with its own copy of the file) that CanvasKit never frees, so
+ * building a provider from scratch per font load kept a copy of every face for
+ * every load before it. Only a face whose bytes were replaced needs a fresh one:
+ * a provider cannot forget a face.
  */
-export function buildFontProvider(
+export function updateFontProvider(
     ck: CanvasKit,
-): ReturnType<CanvasKit['TypefaceFontProvider']['Make']> | null {
-    if (fontDataCache.size === 0) return null;
-    const provider = ck.TypefaceFontProvider.Make();
-    for (const [name, faces] of fontDataCache) {
-        // All faces register under the SAME family name; the paragraph API
-        // picks between them using each face's own weight/slant metadata.
-        for (const data of [faces.regular, faces.bold, faces.italic, faces.boldItalic]) {
-            if (data) provider.registerFont(data, name);
+    state: FontProviderState | null,
+): FontProviderState | null {
+    if (fontDataCache.size === 0) return state;
+    const faces: [key: string, family: string, data: ArrayBuffer][] = [];
+    for (const [name, f] of fontDataCache) {
+        for (const slot of ['regular', 'bold', 'italic', 'boldItalic'] as const) {
+            const data = f[slot];
+            if (data) faces.push([`${slot}:${name}`, name, data]);
         }
     }
-    return provider;
+    let next = state;
+    if (next && faces.some(([key, , data]) => (next?.registered.get(key) ?? data) !== data)) {
+        next.provider.delete();
+        next = null;
+    }
+    next ??= { provider: ck.TypefaceFontProvider.Make(), registered: new Map() };
+    for (const [key, name, data] of faces) {
+        if (next.registered.has(key)) continue;
+        // All faces register under the SAME family name; the paragraph API
+        // picks between them using each face's own weight/slant metadata.
+        next.provider.registerFont(data, name);
+        next.registered.set(key, data);
+    }
+    return next;
 }
 
 /**
@@ -270,9 +357,12 @@ export async function fontsSettled(timeoutMs = 5_000): Promise<void> {
     }
 }
 
-/** Check if a font's binary data is already cached. */
-export function isFontLoaded(fontFamily: string): boolean {
-    return fontDataCache.has(fontFamily);
+/** Whether the face text of this weight/slant wants is cached — or, for a family
+ *  that doesn't publish it, whether the family is loaded as far as it goes. */
+export function isFontLoaded(fontFamily: string, weight = 400, italic = false): boolean {
+    const faces = fontDataCache.get(fontFamily);
+    if (!faces) return false;
+    return faces[faceSlot(weight, italic)] !== null || settledFonts.has(fontFamily);
 }
 
 /** Get cached font data — the regular weight (or null). */
@@ -289,11 +379,12 @@ export function getFontDataForWeight(
 ): ArrayBuffer | null {
     const faces = fontDataCache.get(fontFamily);
     if (!faces) return null;
+    const { regular, bold, italic: slanted, boldItalic } = faces;
     const wantBold = weight >= 600;
-    if (wantBold && italic) return faces.boldItalic ?? faces.bold ?? faces.italic ?? faces.regular;
-    if (wantBold) return faces.bold ?? faces.regular;
-    if (italic) return faces.italic ?? faces.regular;
-    return faces.regular;
+    if (wantBold && italic) return boldItalic ?? bold ?? slanted ?? regular;
+    if (wantBold) return bold ?? regular ?? boldItalic ?? slanted;
+    if (italic) return slanted ?? regular ?? boldItalic ?? bold;
+    return regular ?? bold ?? slanted ?? boldItalic;
 }
 
 // ─── Document embedding ─────────────────────────────────────────────────────
@@ -304,21 +395,32 @@ export function getFontDataForWeight(
 
 /**
  * The bytes for one face, fetching the family first if it isn't loaded yet.
- * Used when saving, to embed exactly the faces the document needs.
+ * Used when saving, to embed exactly the faces the document needs. Null when the
+ * face exists but could not be fetched: a stand-in would be embedded AS that
+ * face, and the document would open with it for good.
  */
 export async function getFaceBytes(
     fontFamily: string,
     weight: number,
     italic = false,
 ): Promise<ArrayBuffer | null> {
-    if (!fontDataCache.has(fontFamily)) {
+    if (!isFontLoaded(fontFamily, weight, italic)) {
+        retryAfter.delete(fontFamily); // a save asks once, whatever the redraws are waiting for
         await loadGoogleFontData(fontFamily);
         // `loadGoogleFontData` returns null while a fetch is already in flight
         // for this family, so wait for whichever request is running to land
         // rather than reporting the face as unavailable.
         await fontsSettled();
+        if (!isFontLoaded(fontFamily, weight, italic)) return null;
     }
     return getFontDataForWeight(fontFamily, weight, italic);
+}
+
+function sameBytes(a: ArrayBuffer | null, b: ArrayBuffer): boolean {
+    if (!a || a.byteLength !== b.byteLength) return false;
+    const x = new Uint8Array(a);
+    const y = new Uint8Array(b);
+    return x.every((v, i) => v === y[i]);
 }
 
 /** One face as embedded in a document. */
@@ -342,29 +444,16 @@ export function registerEmbeddedFaces(faces: EmbeddedFace[]): number {
     const touched = new Set<string>();
     for (const face of faces) {
         if (!face.bytes || face.bytes.byteLength === 0) continue;
-        const existing = fontDataCache.get(face.family) ?? {
-            regular: face.bytes,
-            bold: null,
-            italic: null,
-            boldItalic: null,
-        };
-        const slot: keyof FontFaces =
-            face.weight >= 600
-                ? face.italic
-                    ? 'boldItalic'
-                    : 'bold'
-                : face.italic
-                  ? 'italic'
-                  : 'regular';
-        existing[slot] = face.bytes;
+        // Only the slot this face fills: the others stay empty, so whoever needs
+        // one of them still fetches it.
+        const existing = fontDataCache.get(face.family) ?? emptyFaces();
+        const slot = faceSlot(face.weight, face.italic);
+        // Same file as before (the document was reopened): keep the buffer in
+        // hand, so nothing downstream takes it for a replaced face.
+        if (!sameBytes(existing[slot], face.bytes)) existing[slot] = face.bytes;
         fontDataCache.set(face.family, existing);
-        // A family that previously 404'd may well be embedded here; clear the
-        // negative cache so it is no longer treated as unavailable.
-        failedFonts.delete(face.family);
         touched.add(face.family);
     }
-    if (touched.size) {
-        for (const cb of fontLoadCallbacks) cb();
-    }
+    if (touched.size) notifyFontsChanged();
     return touched.size;
 }

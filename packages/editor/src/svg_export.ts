@@ -14,7 +14,7 @@ import {
     matrixToSVGTransform,
     rgbToHex,
 } from './svg_utils';
-import type { NodeStyle, Paint, SceneNode } from './types';
+import type { NodeStyle, Paint, SceneNode, Stroke } from './types';
 import { isGradient, isMeshGradient, isPattern, isSolid } from './types';
 
 // ─── Lookup Tables ──────────────────────────────────────────────────────────
@@ -29,6 +29,13 @@ import { isGradient, isMeshGradient, isPattern, isSolid } from './types';
  * Plain `data-*`, so every other SVG renderer simply ignores it.
  */
 export const CANVAS_BACKGROUND_ROLE = 'canvas-background';
+
+/**
+ * `data-dadaki-role` value marking a shape written as several elements, because
+ * it has more fills or strokes than the one of each SVG allows, or a stroke that
+ * isn't centered on its outline. Import puts it back together.
+ */
+export const PAINT_STACK_ROLE = 'paint-stack';
 
 const CAP_MAP = ['butt', 'round', 'square'] as const;
 const JOIN_MAP = ['miter', 'round', 'bevel'] as const;
@@ -52,6 +59,38 @@ export const BLEND_MODE_MAP = [
     'color',
     'luminosity',
 ] as const;
+
+/** The stroke fields an export reads. */
+type ExportStroke = Omit<Stroke, 'alignment'> & { alignment?: Stroke['alignment'] };
+
+/** Which side of the outline a stroke sits on; null when centered. */
+function offCenter(stroke: ExportStroke): 'Inner' | 'Outer' | null {
+    const a = stroke.alignment;
+    return a === 'Inner' || a === 'Outer' ? a : null;
+}
+
+/** A box around a shape's outline, in its own space. Control points bound a
+ *  curve, so a path's may be generous. */
+function localBounds(node: SceneNode): { x: number; y: number; w: number; h: number } {
+    const { Rect, Ellipse, Path } = node.geometry;
+    if (Rect) return { x: 0, y: 0, w: Rect.width, h: Rect.height };
+    if (Ellipse) {
+        const { radius_x: rx, radius_y: ry } = Ellipse;
+        return { x: -rx, y: -ry, w: 2 * rx, h: 2 * ry };
+    }
+    let [x0, y0, x1, y1] = [Infinity, Infinity, -Infinity, -Infinity];
+    for (const sp of Path?.subpaths ?? []) {
+        for (const p of sp.points) {
+            for (const [x, y] of [[p.x, p.y], p.cp1, p.cp2]) {
+                x0 = Math.min(x0, x);
+                y0 = Math.min(y0, y);
+                x1 = Math.max(x1, x);
+                y1 = Math.max(y1, y);
+            }
+        }
+    }
+    return x0 <= x1 ? { x: x0, y: y0, w: x1 - x0, h: y1 - y0 } : { x: 0, y: 0, w: 0, h: 0 };
+}
 
 // ─── Types ──────────────────────────────────────────────────────────────────
 
@@ -427,29 +466,37 @@ export function buildSVGFromData(input: SVGExportInput): string {
             // Radial focal point (fx/fy/fr): emit only when it differs from the
             // center, so concentric gradients stay clean.
             const f = paint.focal;
+            // An elliptical or rotated radial keeps its raw circle and carries
+            // the shape in a matrix, as in the engine.
+            const transformAttr =
+                paint.transform?.length === 6
+                    ? ` gradientTransform="matrix(${paint.transform.join(' ')})"`
+                    : '';
             const focalAttr = f ? ` fx="${f.x}" fy="${f.y}"${f.r ? ` fr="${f.r}"` : ''}` : '';
             gradientDefs.push(
                 `<radialGradient id="${gradId}" cx="${paint.start_x}" cy="${paint.start_y}" ` +
-                    `r="${radius}" gradientUnits="userSpaceOnUse"${focalAttr}${spreadAttr}>` +
+                    `r="${radius}" gradientUnits="userSpaceOnUse"${transformAttr}${focalAttr}${spreadAttr}>` +
                     `${stops}</radialGradient>`,
             );
         }
         return `url(#${gradId})`;
     };
 
-    /** Build SVG style attributes string for a shape node.
-     *  Reads from the canonical `fills[]` / `strokes[]` arrays, with
-     *  fallback to legacy scalar fields for older documents. */
-    const buildStyleAttrs = (style: NodeStyle, suppressFill = false): string => {
-        // Resolve canonical fill/stroke from arrays, falling back to legacy fields
-        const fills = suppressFill
+    /** A shape's fills and strokes, bottom first: the canonical `fills[]` /
+     *  `strokes[]` arrays, with fallback to legacy scalar fields for older
+     *  documents. */
+    const paintsOf = (
+        style: NodeStyle,
+        suppressFill = false,
+    ): { fills: Paint[]; strokes: ExportStroke[] } => ({
+        fills: suppressFill
             ? []
             : style.fills && style.fills.length > 0
               ? style.fills
               : style.fill
                 ? [style.fill]
-                : [];
-        const strokeEntries =
+                : [],
+        strokes:
             style.strokes && style.strokes.length > 0
                 ? style.strokes
                 : style.stroke
@@ -464,8 +511,13 @@ export function buildSVGFromData(input: SVGExportInput): string {
                             miter_limit: style.miter_limit ?? 4,
                         },
                     ]
-                  : [];
+                  : [],
+    });
 
+    /** Build SVG style attributes string for a shape node: its first fill and
+     *  first stroke, which is all one element can carry. */
+    const buildStyleAttrs = (style: NodeStyle, suppressFill = false): string => {
+        const { fills, strokes: strokeEntries } = paintsOf(style, suppressFill);
         const fillPaint = fills.length > 0 ? fills[0] : null;
         const sk = strokeEntries.length > 0 ? strokeEntries[0] : null;
 
@@ -672,8 +724,6 @@ export function buildSVGFromData(input: SVGExportInput): string {
                 isLP ? { id, world } : undefined,
             );
         } else {
-            // Leaf shape: carry any effect filter on the shape element itself.
-            const attrs = buildStyleAttrs(node.style, suppressFill) + filterAttr;
             const geo = node.geometry;
 
             /** The node's outline element with the given attributes — reused
@@ -704,34 +754,9 @@ export function buildSVGFromData(input: SVGExportInput): string {
                 return '';
             };
 
-            // Mesh-gradient fill: SVG 1.1 can't express it, so emit the
-            // pre-rasterized mesh as an <image> clipped by the shape's own
-            // outline, with the shape itself on top carrying the stroke.
-            const firstFill = (node.style.fills ?? [])[0];
-            const meshRaster =
-                !suppressFill && firstFill && isMeshGradient(firstFill)
-                    ? meshRasters?.[meshContentHash(firstFill)]
-                    : undefined;
-            if (meshRaster && (geo.Rect || geo.Ellipse || geo.Path)) {
-                const clipId = `meshclip${id}`;
-                const op = node.style.opacity ?? 1.0;
-                const opAttr = op < 1 ? ` opacity="${op}"` : '';
-                nodeSvg += `<clipPath id="${clipId}">${shapeEl('')}</clipPath>`;
-                nodeSvg += `<image href="${meshRaster.href}" x="${meshRaster.x}" y="${meshRaster.y}" width="${meshRaster.w}" height="${meshRaster.h}" preserveAspectRatio="none" clip-path="url(#${clipId})"${opAttr} />`;
-                nodeSvg += shapeEl(buildStyleAttrs(node.style, true) + filterAttr);
-            } else if (geo.Rect || geo.Ellipse || geo.Path) {
-                nodeSvg += shapeEl(attrs);
-            } else if (geo.Image) {
-                const href = imageDataUris?.[geo.Image.image_id] ?? '';
-                const op = node.style.opacity ?? 1.0;
-                const opAttr = op < 1 ? ` opacity="${op}"` : '';
-                // Emit `image-rendering` so nearest-neighbour sampling survives
-                // an export/re-import round trip. `pixelated` is the CSS Images
-                // 3 keyword; `optimizeSpeed` is the SVG 1.1 spelling that resvg
-                // and older renderers understand, so prefer it for portability.
-                const renderAttr = geo.Image.pixelated ? ' image-rendering="optimizeSpeed"' : '';
-                nodeSvg += `<image x="0" y="0" width="${geo.Image.width}" height="${geo.Image.height}" href="${href}"${opAttr}${renderAttr}${filterAttr} preserveAspectRatio="none" />`;
-            } else if (geo.Text) {
+            /** A text node's element, likewise. */
+            const textEl = (attrs: string): string => {
+                if (!geo.Text) return '';
                 const textAnchorMap = ['start', 'middle', 'end'];
                 const fontFamily = geo.Text.font_family
                     ? ` font-family="${escapeXml(geo.Text.font_family)}"`
@@ -752,20 +777,131 @@ export function buildSVGFromData(input: SVGExportInput): string {
                 const lines = content.split('\n');
                 if (onPath) {
                     // Text on a path: reference a world-space path def via <textPath>.
-                    const defId = `tp-${id}`;
-                    textPathDefs.push(`<path id="${defId}" d="${onPath.d}" fill="none"/>`);
-                    nodeSvg += `<text font-size="${geo.Text.font_size}"${fontFamily}${weightAttr}${styleAttr}${lsAttr} ${attrs}><textPath href="#${defId}">${escapeXml(content.replace(/\n/g, ' '))}</textPath></text>`;
-                } else if (lines.length <= 1) {
-                    nodeSvg += `<text x="0" y="0" font-size="${geo.Text.font_size}"${fontFamily}${textAnchor}${lineHeightAttr}${weightAttr}${styleAttr}${lsAttr} ${attrs}>${escapeXml(content)}</text>`;
-                } else {
-                    const lh = geo.Text.line_height || 1.2;
-                    nodeSvg += `<text x="0" y="0" font-size="${geo.Text.font_size}"${fontFamily}${textAnchor}${lineHeightAttr}${weightAttr}${styleAttr}${lsAttr} ${attrs}>`;
-                    for (let i = 0; i < lines.length; i++) {
-                        const dy = i === 0 ? '0' : `${lh}em`;
-                        nodeSvg += `<tspan x="0" dy="${dy}">${escapeXml(lines[i])}</tspan>`;
-                    }
-                    nodeSvg += '</text>';
+                    return `<text font-size="${geo.Text.font_size}"${fontFamily}${weightAttr}${styleAttr}${lsAttr} ${attrs}><textPath href="#tp-${id}">${escapeXml(content.replace(/\n/g, ' '))}</textPath></text>`;
                 }
+                if (lines.length <= 1) {
+                    return `<text x="0" y="0" font-size="${geo.Text.font_size}"${fontFamily}${textAnchor}${lineHeightAttr}${weightAttr}${styleAttr}${lsAttr} ${attrs}>${escapeXml(content)}</text>`;
+                }
+                const lh = geo.Text.line_height || 1.2;
+                const spans = lines.map(
+                    (line, i) =>
+                        `<tspan x="0" dy="${i === 0 ? '0' : `${lh}em`}">${escapeXml(line)}</tspan>`,
+                );
+                return `<text x="0" y="0" font-size="${geo.Text.font_size}"${fontFamily}${textAnchor}${lineHeightAttr}${weightAttr}${styleAttr}${lsAttr} ${attrs}>${spans.join('')}</text>`;
+            };
+            const outlined = !!(geo.Rect || geo.Ellipse || geo.Path);
+            const paintedEl = outlined ? shapeEl : textEl;
+            if (onPath) {
+                textPathDefs.push(`<path id="tp-${id}" d="${onPath.d}" fill="none"/>`);
+            }
+
+            /** The mesh `paint` as an image clipped to the shape, if it is one. */
+            const meshFillEl = (paint: Paint, clipId: string, opAttr = ''): string => {
+                const raster = isMeshGradient(paint)
+                    ? meshRasters?.[meshContentHash(paint)]
+                    : undefined;
+                if (!raster || !outlined) return '';
+                return (
+                    `<clipPath id="${clipId}">${shapeEl('')}</clipPath>` +
+                    `<image href="${raster.href}" x="${raster.x}" y="${raster.y}" width="${raster.w}" height="${raster.h}" preserveAspectRatio="none" clip-path="url(#${clipId})"${opAttr} />`
+                );
+            };
+
+            /** Attributes confining a double-width stroke to one side of the
+             *  outline, with the def they refer to. */
+            const strokeSide = (stroke: ExportStroke, side: 'Inner' | 'Outer', refId: string) => {
+                const rule = node.style.fill_rule ? ' clip-rule="evenodd" fill-rule="evenodd"' : '';
+                if (side === 'Inner') {
+                    const def = `<clipPath id="${refId}">${shapeEl(rule.trim())}</clipPath>`;
+                    return { def, attr: ` clip-path="url(#${refId})"` };
+                }
+                // The canvas minus the shape. A miter reaches as far as its limit.
+                const b = localBounds(node);
+                const pad = stroke.width * Math.max(2, stroke.miter_limit ?? 4) + 1;
+                const box = `x="${b.x - pad}" y="${b.y - pad}" width="${b.w + 2 * pad}" height="${b.h + 2 * pad}"`;
+                const def =
+                    `<mask id="${refId}" maskUnits="userSpaceOnUse" ${box}>` +
+                    `<rect ${box} fill="#ffffff" />${shapeEl(`fill="#000000"${rule}`)}</mask>`;
+                return { def, attr: ` mask="url(#${refId})"` };
+            };
+
+            const paints = paintsOf(node.style, suppressFill);
+            const needsStack =
+                (outlined || !!geo.Text) &&
+                (paints.fills.length > 1 ||
+                    paints.strokes.length > 1 ||
+                    (outlined && paints.strokes.some((s) => s.width > 0 && offCenter(s))));
+            if (needsStack) {
+                const layer = { ...node.style, opacity: 1, blend_mode: 0, effects: [] };
+                let body = '';
+                let hasImage = false;
+                paints.fills.forEach((fill, i) => {
+                    const mesh = meshFillEl(fill, `meshclip${id}-${i}`);
+                    if (mesh) hasImage = true;
+                    body +=
+                        mesh ||
+                        paintedEl(
+                            buildStyleAttrs({ ...layer, fills: [fill], strokes: [], stroke: null }),
+                        );
+                });
+                paints.strokes.forEach((stroke, i) => {
+                    const side = outlined ? offCenter(stroke) : null;
+                    const width = side ? stroke.width * 2 : stroke.width;
+                    const attrs = buildStyleAttrs({
+                        ...layer,
+                        fills: [],
+                        fill: null,
+                        strokes: [{ ...stroke, width } as Stroke],
+                    });
+                    if (!side) {
+                        body += paintedEl(attrs);
+                        return;
+                    }
+                    const { def, attr } = strokeSide(stroke, side, `strokeside${id}-${i}`);
+                    maskDefs.push(def);
+                    body += paintedEl(`${attrs}${attr} data-dadaki-align="${side}"`);
+                });
+                const op = node.style.opacity ?? 1.0;
+                const bm = BLEND_MODE_MAP[node.style.blend_mode || 0];
+                nodeSvg +=
+                    `<g${hasImage ? '' : ` data-dadaki-role="${PAINT_STACK_ROLE}"`}` +
+                    (op < 1 ? ` opacity="${op}"` : '') +
+                    (bm && bm !== 'normal' ? ` style="mix-blend-mode:${bm}"` : '') +
+                    `${filterAttr}>${body}</g></g>`;
+                return nodeSvg;
+            }
+
+            // One element: carry any effect filter on the shape itself.
+            const attrs = buildStyleAttrs(node.style, suppressFill) + filterAttr;
+
+            // Mesh-gradient fill: SVG 1.1 can't express it, so emit the
+            // pre-rasterized mesh as an <image> clipped by the shape's own
+            // outline, with the shape itself on top carrying the stroke.
+            const nodeOp = node.style.opacity ?? 1.0;
+            const mesh = paints.fills[0]
+                ? meshFillEl(
+                      paints.fills[0],
+                      `meshclip${id}`,
+                      nodeOp < 1 ? ` opacity="${nodeOp}"` : '',
+                  )
+                : '';
+            if (mesh) {
+                nodeSvg += mesh;
+                nodeSvg += shapeEl(buildStyleAttrs(node.style, true) + filterAttr);
+            } else if (outlined) {
+                nodeSvg += shapeEl(attrs);
+            } else if (geo.Image) {
+                const href = imageDataUris?.[geo.Image.image_id] ?? '';
+                const op = node.style.opacity ?? 1.0;
+                const opAttr = op < 1 ? ` opacity="${op}"` : '';
+                // Emit `image-rendering` so nearest-neighbour sampling survives
+                // an export/re-import round trip. `pixelated` is the CSS Images
+                // 3 keyword; `optimizeSpeed` is the SVG 1.1 spelling that resvg
+                // and older renderers understand, so prefer it for portability.
+                const renderAttr = geo.Image.pixelated ? ' image-rendering="optimizeSpeed"' : '';
+                nodeSvg += `<image x="0" y="0" width="${geo.Image.width}" height="${geo.Image.height}" href="${href}"${opAttr}${renderAttr}${filterAttr} preserveAspectRatio="none" />`;
+            } else if (geo.Text) {
+                nodeSvg += textEl(attrs);
             }
         }
         nodeSvg += `</g>`;

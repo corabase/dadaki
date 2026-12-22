@@ -83,10 +83,10 @@ export function colorToHex(c: Color, withAlpha = true): string {
     return withAlpha && (c.a ?? 1) < 1 ? `${base}${toHex2(c.a ?? 1)}` : base;
 }
 
-/** Parse #RGB / #RRGGBB / #RRGGBBAA (with or without '#'). Returns null if invalid. */
+/** Parse #RGB / #RGBA / #RRGGBB / #RRGGBBAA (with or without '#'). Returns null if invalid. */
 export function parseHex(input: string): Color | null {
     let h = input.trim().replace(/^#/, '');
-    if (h.length === 3)
+    if (h.length === 3 || h.length === 4)
         h = h
             .split('')
             .map((ch) => ch + ch)
@@ -258,10 +258,15 @@ class ColorPicker {
     private a = 1;
     private opts: OpenOptions | null = null;
     private anchor: HTMLElement | null = null;
-    private dirty = false; // an edit happened since open → commit on close
+    private dirty = false; // live edits not yet settled → commit on close
     private onDocDown = (e: MouseEvent) => this.handleOutside(e);
     private onKey = (e: KeyboardEvent) => {
-        if (e.key === 'Escape') this.close();
+        if (e.key !== 'Escape') return;
+        // It closes the picker and nothing else: the canvas would take the same
+        // key as "deselect", or leave the edit mode the color belongs to.
+        e.preventDefault();
+        e.stopPropagation();
+        this.close();
     };
     private onReposition = () => this.position();
 
@@ -409,6 +414,7 @@ class ColorPicker {
 
     // ── Open / close ──
     open(anchor: HTMLElement, color: Color, opts: OpenOptions) {
+        this.close(); // settle whatever it was editing
         this.anchor = anchor;
         this.opts = opts;
         this.dirty = false;
@@ -459,7 +465,9 @@ class ColorPicker {
     }
 
     private position() {
-        if (!this.anchor) return;
+        // Committing a color rebuilds the panel row the swatch was in. A detached
+        // anchor measures as 0,0; stay where the picker already is.
+        if (!this.anchor?.isConnected) return;
         const r = this.anchor.getBoundingClientRect();
         const pw = this.root.offsetWidth || 240;
         const ph = this.root.offsetHeight || 300;
@@ -485,7 +493,9 @@ class ColorPicker {
     }
     private emit(done: boolean) {
         if (!this.opts) return;
-        this.dirty = true;
+        // Once settled there is nothing left to commit. Committing again on close
+        // would bring back a color undone in the meantime.
+        this.dirty = !done;
         const c = this.color();
         if (done) {
             this.opts.onChange(c);

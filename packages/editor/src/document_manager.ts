@@ -54,7 +54,28 @@ export class DocumentManager {
          * single-writer numbering.
          */
         private siteId = 0,
-    ) {}
+    ) {
+        document.addEventListener('visibilitychange', this.onHide);
+        window.addEventListener('pagehide', this.onHide);
+    }
+
+    /** Leaving the page is the last chance to store a debounced edit: a hidden
+     *  tab can be discarded without another event. */
+    private onHide = (e: Event): void => {
+        if (e.type === 'visibilitychange' && document.visibilityState !== 'hidden') return;
+        this.flushAll();
+    };
+
+    private flushAll(): void {
+        for (const doc of this.docs) doc.autosave?.flush();
+    }
+
+    /** Store what is pending and let go of the page. For `EditorHandle.destroy`. */
+    dispose(): void {
+        this.flushAll();
+        document.removeEventListener('visibilitychange', this.onHide);
+        window.removeEventListener('pagehide', this.onHide);
+    }
 
     /** True once we've told the user a peer is on a newer build. */
     private warnedAboutNewerPeer = false;
@@ -128,7 +149,7 @@ export class DocumentManager {
         const doc = new Document(name);
         this.docs.push(doc);
         this.activate(doc.id);
-        this.persistManifest();
+        this.persistManifest().catch(console.error);
         logAppEvent('document_created');
         return doc;
     }
@@ -137,7 +158,7 @@ export class DocumentManager {
     adopt(doc: Document): void {
         this.docs.push(doc);
         this.activate(doc.id);
-        this.persistManifest();
+        this.persistManifest().catch(console.error);
     }
 
     /** Restore a version snapshot as a new tab (never overwrites current work). */
@@ -149,6 +170,8 @@ export class DocumentManager {
         const doc = new Document(`${entry.name} (restored ${time})`);
         doc.pendingBytes = entry.bytes; // lazily deserialized on activate
         this.adopt(doc);
+        // Store it now: a tab that exists only in the manifest is gone on reload.
+        if (!doc.scratchId) doc.autosave?.trigger();
         logAppEvent('document_opened', { source: 'backup' });
         this.hostEvents.opened?.(doc);
     }
@@ -157,14 +180,23 @@ export class DocumentManager {
     close(id: string): void {
         const doc = this.byId(id);
         if (!doc) return;
+        if (doc === this.active()) {
+            // Finish what is under way first: text still being typed is unsaved
+            // work, and belongs in the backup taken below.
+            this.input.commitActiveTextEdit();
+            this.input.cancelGesture();
+        }
         if (doc.dirty && !window.confirm(`"${doc.name}" has unsaved changes. Close anyway?`))
             return;
 
         logAppEvent('document_closed');
 
         // Capture a final version snapshot before dropping the working copy, so
-        // the closed document stays recoverable from the backups list.
-        doc.autosave?.snapshotNow();
+        // the closed document stays recoverable from the backups list. A tab
+        // that was never viewed, or could not be read, has no engine holding it:
+        // its stored bytes are the document.
+        if (doc.pendingBytes) AutosaveManager.backup(doc.id, doc.name, doc.pendingBytes);
+        if (doc.autosave && (!doc.scratchId || doc.dirty)) doc.autosave.snapshotNow();
 
         // Tell the host while the document is still fully addressable, so it
         // can flush a pending save (which needs to look the doc up and
@@ -174,7 +206,10 @@ export class DocumentManager {
         const idx = this.docs.findIndex((d) => d.id === id);
         this.docs.splice(idx, 1);
         // Remove the working-copy slot (so it won't reopen), but KEEP its backups.
+        // A save still waiting would put the slot straight back.
+        doc.autosave?.cancel();
         PersistenceManager.deleteDocument(id).catch(console.error);
+        if (doc.scratchId) PersistenceManager.deleteDocument(doc.scratchId).catch(console.error);
 
         if (this.docs.length === 0) {
             // Always keep one document open.
@@ -187,7 +222,7 @@ export class DocumentManager {
         } else {
             this.renderTabs();
         }
-        this.persistManifest();
+        this.persistManifest().catch(console.error);
     }
 
     /** Cycle the active tab by direction (+1 next, -1 previous), wrapping. */
@@ -218,22 +253,27 @@ export class DocumentManager {
         // load into it (SVG import parses into the active engine).
         const isNative = isNativeDoc(picked.file.name);
         const doc = this.create(stripExt(picked.file.name));
-        const ok = await FileIO.loadFile(this.scene.engine!, picked.file, (svg) =>
-            this.ui.parseSVG(svg),
+        const ok = await FileIO.loadFile(doc.engine!, picked.file, (svg) =>
+            // The import decodes images first, and lands in the active document —
+            // so bring this one back if the user looked at another meanwhile.
+            this.ui.parseSVG(svg, undefined, () => this.activate(doc.id)),
         );
         if (!ok) {
+            doc.markSaved(); // a half-finished import is nothing to ask about
             this.close(doc.id);
             return;
         }
         doc.fileHandle = isNative ? picked.handle : null;
-        this.scene.invalidateCache();
+        if (doc.id === this.activeId) {
+            this.scene.invalidateCache();
+            this.ui.updateLayerList();
+            this.ui.syncWithSelection();
+        }
         doc.markSaved();
-        this.ui.updateLayerList();
-        this.ui.syncWithSelection();
         this.refreshChrome();
         this.renderTabs();
         doc.autosave?.trigger();
-        this.persistManifest();
+        this.persistManifest().catch(console.error);
 
         const ext = picked.file.name.split('.').pop() || 'unknown';
         logAppEvent('document_opened', { source: 'picker', format: ext });
@@ -255,10 +295,10 @@ export class DocumentManager {
         if (doc.id === this.activeId) this.fileService.activeDoc = doc;
         this.refreshChrome();
         this.renderTabs();
-        this.persistManifest();
+        this.persistManifest().catch(console.error);
         // A rename is a document change the host must persist too — without
         // this, an embedding app (cloud) never saves the new name.
-        this.hostEvents.mutated?.(doc);
+        if (!doc.scratchId) this.hostEvents.mutated?.(doc);
     }
 
     /** Switch the editor to a different document. */
@@ -272,6 +312,7 @@ export class DocumentManager {
         // 1. Exit any editing / gesture on the outgoing document first, while
         //    the scene still points at its engine.
         this.input.commitActiveTextEdit(); // close any open inline text overlay
+        this.input.cancelGesture(); // a drag can't carry on in another document
         this.input.exitEditMode();
         this.input.currentPathPoints = [];
         this.scene.endGesture(); // no-op unless a gesture is mid-flight
@@ -333,7 +374,8 @@ export class DocumentManager {
         if (
             this.scene.inGesture ||
             this.renderer.editingTextId != null ||
-            this.input.isDraggingHandle
+            this.input.isDraggingHandle ||
+            this.input.gestureInFlight()
         ) {
             return false;
         }
@@ -381,6 +423,7 @@ export class DocumentManager {
                 if (present.has(id)) doc.engine.select_node(id, true);
             }
         }
+        this.input.adoptReplacedDocument();
         this.ui.updateLayerList();
         this.ui.syncWithSelection();
         this.renderer.requestRender();
@@ -421,17 +464,25 @@ export class DocumentManager {
                 const doc = new Document(s.name, s.id);
                 doc.fileHandle = s.handle;
                 doc.pendingBytes = s.bytes; // stays lazy until activated
+                if (s.unsaved) doc.markMutated();
                 this.docs.push(doc);
             }
         }
 
+        let migrated: Promise<void> | null = null;
         if (this.docs.length === 0) {
             // Migrate a pre-tabs autosave, if present.
             const legacy = await PersistenceManager.loadLegacyScene();
             const doc = new Document('Untitled');
             if (legacy) {
                 doc.pendingBytes = legacy;
-                PersistenceManager.clearLegacyScene().catch(() => {});
+                migrated = PersistenceManager.saveDocument({
+                    id: doc.id,
+                    name: doc.name,
+                    bytes: legacy,
+                    handle: null,
+                    updatedAt: Date.now(),
+                });
             }
             this.docs.push(doc);
         }
@@ -439,7 +490,13 @@ export class DocumentManager {
         const wanted =
             manifest?.active && this.byId(manifest.active) ? manifest.active : this.docs[0].id;
         this.activate(wanted, true);
-        this.persistManifest();
+        const listed = this.persistManifest();
+        // The legacy copy goes only once the new one is stored and listed.
+        if (migrated) {
+            Promise.all([migrated, listed])
+                .then(() => PersistenceManager.clearLegacyScene())
+                .catch(console.error);
+        }
     }
 
     // ─── Internals ──────────────────────────────────────────────────────────
@@ -449,7 +506,9 @@ export class DocumentManager {
         // Every scene mutation funnels through here regardless of how it was
         // triggered (gesture, menu, SVG import, paste, programmatic), so this
         // is the one place a host can reliably learn "this document changed".
-        this.hostEvents.mutated?.(doc);
+        // An unreadable document's canvas is not the document: a host told it
+        // changed would save the blank over the original.
+        if (!doc.scratchId) this.hostEvents.mutated?.(doc);
         // Autosave itself is triggered by the WasmScene mutation wrappers via
         // this.scene.autosave (= doc.autosave). Here we only reflect the dirty
         // state in the chrome.
@@ -469,13 +528,22 @@ export class DocumentManager {
             // This path covers restoring an autosave and reopening a tab, where
             // a truncated or too-new document used to look like a blank one.
             FileIO.announce(result, doc.name);
-            if (result.ok) void adoptEmbeddedFonts(doc.engine);
-            doc.pendingBytes = null;
+            if (result.ok) {
+                void adoptEmbeddedFonts(doc.engine);
+                doc.pendingBytes = null;
+            } else {
+                // Keep the original out of reach of everything that writes: the
+                // autosave slot, and ⌘S to the file it came from.
+                doc.scratchId = `${doc.id}-scratch-${Date.now().toString(36)}`;
+                doc.fileHandle = null;
+                this.persistManifest().catch(console.error);
+            }
         }
         doc.history = new History(this.maxHistory);
-        doc.autosave = new AutosaveManager(doc.engine, doc.id, () => ({
+        doc.autosave = new AutosaveManager(doc.engine, doc.scratchId ?? doc.id, () => ({
             name: doc.name,
             handle: doc.fileHandle,
+            unsaved: doc.dirty,
         }));
     }
 
@@ -490,11 +558,11 @@ export class DocumentManager {
         );
     }
 
-    private persistManifest(): void {
-        PersistenceManager.saveManifest({
-            open: this.docs.map((d) => d.id),
+    private persistManifest(): Promise<void> {
+        return PersistenceManager.saveManifest({
+            open: this.docs.flatMap((d) => (d.scratchId ? [d.id, d.scratchId] : [d.id])),
             active: this.activeId,
-        }).catch(console.error);
+        });
     }
 }
 

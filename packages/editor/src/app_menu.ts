@@ -49,6 +49,8 @@ export class AppMenu {
     constructor(
         private btn: HTMLButtonElement,
         private cb: AppMenuCallbacks,
+        /** Aborts when the editor is destroyed. */
+        signal: AbortSignal,
     ) {
         this.dropdown = document.createElement('div');
         this.dropdown.className = 'app-menu-dropdown';
@@ -60,10 +62,15 @@ export class AppMenu {
             this.toggle();
         });
         // Close on any outside interaction.
-        document.addEventListener('click', () => this.close());
-        document.addEventListener('keydown', (e) => {
-            if (e.key === 'Escape') this.close();
-        });
+        document.addEventListener('click', () => this.close(), { signal });
+        document.addEventListener(
+            'keydown',
+            (e) => {
+                if (e.key === 'Escape') this.close();
+            },
+            { signal },
+        );
+        signal.addEventListener('abort', () => this.dropdown.remove());
     }
 
     private buildItems(): void {

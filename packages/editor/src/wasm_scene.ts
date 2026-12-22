@@ -171,18 +171,25 @@ export class WasmScene {
     /** Add a guide on `axis` ('x' = vertical, 'y' = horizontal). Returns its index. */
     addGuide(axis: 'x' | 'y', pos: number): number {
         const idx = this.engine!.add_guide(axis, pos);
-        this.autosave?.trigger();
+        this.commitGuides();
         return idx;
     }
 
-    /** Move an existing guide (live drag; no autosave churn per frame). */
+    /** Guides changed for good: mark the document edited and save it. Called on
+     *  add and remove, and by whoever ends a `setGuide` drag. */
+    commitGuides(): void {
+        this.invalidateCache();
+        this.autosave?.trigger();
+    }
+
+    /** Move an existing guide (live drag; finish with `commitGuides`). */
     setGuide(axis: 'x' | 'y', index: number, pos: number): void {
         this.engine!.set_guide(axis, index, pos);
     }
 
     removeGuide(axis: 'x' | 'y', index: number): void {
         this.engine!.remove_guide(axis, index);
-        this.autosave?.trigger();
+        this.commitGuides();
     }
 
     // ─── Color swatches ──────────────────────────────────────────────────────
@@ -201,6 +208,7 @@ export class WasmScene {
      *  the caller pushes history around any accompanying recolor). */
     setSwatches(list: import('./types').Color[]): void {
         this.engine!.set_swatches_json(JSON.stringify(list));
+        this.invalidateCache();
         this.autosave?.trigger();
     }
 
@@ -209,41 +217,54 @@ export class WasmScene {
     /** The path node a text flows along, or null. Lazily re-reads the persisted
      *  links from the engine after a deserialize. */
     getTextPath(textId: number): number | null {
+        return this.getTextPathLinks().get(textId) ?? null;
+    }
+
+    /** Every text→path link in the current document. Read this rather than the
+     *  `textPathLinks` field, which still holds the previous document's links
+     *  until something asks. */
+    getTextPathLinks(): ReadonlyMap<number, number> {
         if (!this._textPathsLoaded) {
             this.reloadTextPaths();
             this._textPathsLoaded = true;
         }
-        return this.textPathLinks.get(textId) ?? null;
+        return this.textPathLinks;
     }
 
     /** Link a text node to a path so its glyphs flow along it. */
     setTextPath(textId: number, pathId: number): void {
-        this.saveHistory();
-        this.textPathLinks.set(textId, pathId);
-        // Park the text node's transform at the path's center. The glyphs are
-        // drawn from the path's world outline (the renderer undoes this transform),
-        // so its only job is to give the text node bounds that overlap the path —
-        // otherwise the node would be viewport-culled and never reach the renderer.
-        const b = this.getNodeBounds(pathId);
-        if (b && b.length >= 4) {
-            this.setNodeTransformComponents(textId, {
-                x: (b[0] + b[2]) / 2,
-                y: (b[1] + b[3]) / 2,
-                rotation_deg: 0,
-                skew_x_deg: 0,
-                skew_y_deg: 0,
-                scale_x: 1,
-                scale_y: 1,
-            });
-        }
-        this.persistTextPaths();
-        this.invalidateCache();
-        this.autosave?.trigger();
+        this.transaction(() => {
+            this.getTextPathLinks();
+            this.textPathLinks.set(textId, pathId);
+            this.persistTextPaths();
+            // Park the text node's transform at the path's center. The glyphs are
+            // drawn from the path's world outline (the renderer undoes this
+            // transform), so its only job is to give the text node bounds that
+            // overlap the path — otherwise the node would be viewport-culled and
+            // never reach the renderer.
+            const b = this.getNodeBounds(pathId);
+            if (b && b.length >= 4) {
+                const at = this.worldPointToParentLocal(
+                    textId,
+                    (b[0] + b[2]) / 2,
+                    (b[1] + b[3]) / 2,
+                );
+                this.setNodeTransformComponents(textId, {
+                    x: at.x,
+                    y: at.y,
+                    rotation_deg: 0,
+                    skew_x_deg: 0,
+                    skew_y_deg: 0,
+                    scale_x: 1,
+                    scale_y: 1,
+                });
+            }
+        });
     }
 
     /** Remove a text-on-path link (text returns to normal layout). */
     clearTextPath(textId: number): void {
-        if (!this.textPathLinks.has(textId)) return;
+        if (!this.getTextPathLinks().has(textId)) return;
         this.saveHistory();
         this.textPathLinks.delete(textId);
         this.persistTextPaths();
@@ -451,8 +472,10 @@ export class WasmScene {
      * @param isMutation when true (default) this invalidation reflects a scene
      *   content change, so the dirty counter advances and the active document is
      *   notified. Structural swaps (attach/newDocument/init) pass false.
+     * @param changedIds the only nodes this edit changed, when that is known.
+     *   Everything the renderer baked without them is kept.
      */
-    invalidateCache(isMutation = true) {
+    invalidateCache(isMutation = true, changedIds?: ArrayLike<number>) {
         this._sceneDataDirty = true;
         this._cachedSceneData = null;
         this._cachedArtboards = null;
@@ -467,7 +490,13 @@ export class WasmScene {
         }
         // Invalidate renderer caches (paths, gradients, filled faces) and request a new frame
         if (this.renderer) {
-            this.renderer.invalidateRenderCaches();
+            // Text on a path is laid out from another node's outline, so there
+            // an edit can reach further than the node it was made to.
+            if (changedIds && this.getTextPathLinks().size === 0) {
+                this.renderer.invalidateNodeCaches(changedIds);
+            } else {
+                this.renderer.invalidateRenderCaches();
+            }
         }
     }
 
@@ -590,7 +619,7 @@ export class WasmScene {
     setNodeStyle(id: number, styleJson: string) {
         this.saveHistory();
         this.engine!.set_node_style(id, styleJson);
-        this.invalidateCache();
+        this.invalidateCache(true, [id]);
         this.autosave?.trigger();
         logAppEvent('property_changed', { property: 'style' });
     }
@@ -600,7 +629,7 @@ export class WasmScene {
      *  newly created shapes (where the creation already pushed history). */
     setNodeStyleNoHistory(id: number, styleJson: string) {
         this.engine!.set_node_style(id, styleJson);
-        this.invalidateCache();
+        this.invalidateCache(true, [id]);
     }
 
     /** Set typography properties without pushing an undo entry (used when
@@ -620,13 +649,6 @@ export class WasmScene {
         this.engine!.set_node_visible(id, visible);
         this.invalidateCache();
         this.autosave?.trigger();
-    }
-
-    /** Show/hide a node WITHOUT touching history or the dirty flag. Only for
-     *  work that is not an edit — see `withOnlyVisible`. */
-    setNodeVisibleNoHistory(id: number, visible: boolean) {
-        this.engine!.set_node_visible(id, visible);
-        this.invalidateCache();
     }
 
     /**
@@ -663,11 +685,13 @@ export class WasmScene {
 
         try {
             for (const id of previous.keys()) {
-                if (!keep.has(id)) this.setNodeVisibleNoHistory(id, false);
+                if (!keep.has(id)) this.engine!.set_node_visible(id, false);
             }
+            this.invalidateCache(false);
             return fn();
         } finally {
-            for (const [id, visible] of previous) this.setNodeVisibleNoHistory(id, visible);
+            for (const [id, visible] of previous) this.engine!.set_node_visible(id, visible);
+            this.invalidateCache(false);
         }
     }
 
@@ -702,7 +726,7 @@ export class WasmScene {
     setNodeEffects(id: number, effectsJson: string) {
         this.saveHistory();
         this.engine!.set_node_effects(id, effectsJson);
-        this.invalidateCache();
+        this.invalidateCache(true, [id]);
         this.autosave?.trigger();
         logAppEvent('property_changed', { property: 'effects' });
     }
@@ -711,7 +735,7 @@ export class WasmScene {
      *  the eyedropper applying to a multi-node selection under one undo step). */
     setNodeEffectsNoHistory(id: number, effectsJson: string) {
         this.engine!.set_node_effects(id, effectsJson);
-        this.invalidateCache();
+        this.invalidateCache(true, [id]);
     }
 
     getNodeEffects(id: number): string {
@@ -872,13 +896,19 @@ export class WasmScene {
         this.engine!.select_node(id, multi);
     }
 
+    /** The view's zoom, which the pick tolerance is measured in. Supplied by
+     *  whoever owns the view; without one, a document unit is a pixel. */
+    viewZoom: () => number = () => 1;
+
     hitTest(x: number, y: number): number | undefined {
+        this.engine!.set_hit_zoom(this.viewZoom());
         const result = this.engine!.hit_test(x, y);
         // hit_test returns Option<u32> via wasm-bindgen, which is undefined for None
         return result;
     }
 
     hitTestGrouped(x: number, y: number): number | undefined {
+        this.engine!.set_hit_zoom(this.viewZoom());
         const result = this.engine!.hit_test_grouped(x, y);
         return result;
     }
@@ -971,21 +1001,27 @@ export class WasmScene {
         while (stacks.redo.length < history.redo_len()) stacks.redo.unshift(null);
     }
 
-    /** Record the current editing context alongside a state just pushed onto
-     *  the undo stack. Call immediately after every `history.push_state`. */
-    private pushContext() {
+    /** Push a state onto the undo stack together with the editing context it was
+     *  captured in. The only way anything should reach `history.push_state`. */
+    private pushState(state: Uint8Array) {
         const history = this.history;
         if (!history) return;
         const stacks = this.ctxFor(history);
+        // Not added means the previous edit changed nothing, so this edit takes
+        // over its entry — context included.
+        if (!history.push_state(state)) stacks.undo.pop();
         stacks.undo.push(this.historyContext?.capture() ?? null);
         stacks.redo.length = 0; // push_state clears redo
         this.trimContexts(history, stacks);
     }
 
     undo() {
-        const currentState = this.engine!.serialize_scene();
+        const currentState = this.engine!.serialize_history();
         const currentContext = this.historyContext?.capture() ?? null;
         const stacks = this.ctxFor(this.history!);
+        // Skip entries that would restore exactly what is already on screen.
+        const unchanged = this.history!.drop_unchanged(currentState);
+        if (unchanged > 0) stacks.undo.splice(-unchanged);
         const prevState = this.history!.undo(currentState);
         if (prevState) {
             const prevContext = stacks.undo.pop() ?? null;
@@ -1002,7 +1038,7 @@ export class WasmScene {
     }
 
     redo() {
-        const currentState = this.engine!.serialize_scene();
+        const currentState = this.engine!.serialize_history();
         const currentContext = this.historyContext?.capture() ?? null;
         const stacks = this.ctxFor(this.history!);
         const nextState = this.history!.redo(currentState);
@@ -1050,9 +1086,10 @@ export class WasmScene {
         return this._inTransaction;
     }
 
-    /** Serialize the current scene — for explicit change detection / checkpoints. */
+    /** Serialize the current scene — for explicit change detection / checkpoints.
+     *  Leaves out image and font bytes, so it is only good for this engine. */
     serializeScene(): Uint8Array {
-        return this.engine!.serialize_scene();
+        return this.engine!.serialize_history();
     }
 
     /** Push an explicit serialized state as an undo checkpoint (e.g. the
@@ -1060,16 +1097,13 @@ export class WasmScene {
      *  gesture/transaction owns history. */
     pushHistoryState(state: Uint8Array) {
         if (this._inTransaction) return;
-        this.history!.push_state(state);
-        this.pushContext();
+        this.pushState(state);
         this.autosave?.trigger();
     }
 
     private saveHistory() {
         if (this._inTransaction) return;
-        const state = this.engine!.serialize_scene();
-        this.history!.push_state(state);
-        this.pushContext();
+        this.pushState(this.serializeScene());
     }
 
     /**
@@ -1112,6 +1146,35 @@ export class WasmScene {
 
     getVisibleNodes(minX: number, minY: number, maxX: number, maxY: number): Uint32Array {
         return this.engine!.get_visible_nodes(minX, minY, maxX, maxY);
+    }
+
+    /**
+     * Nodes whose PAINT can reach the rect: strokes, shadows, blur, markers and
+     * wide glyphs all land outside the geometry `getVisibleNodes` goes by. Use
+     * this to decide what to draw, and that one to decide what was selected.
+     */
+    getPaintedNodes(minX: number, minY: number, maxX: number, maxY: number): Uint32Array {
+        return this.engine!.get_painted_nodes(minX, minY, maxX, maxY);
+    }
+
+    /** World box `[minX, minY, maxX, maxY]` a node (or a whole group) paints in. */
+    getPaintBounds(id: number): Float32Array {
+        return this.engine!.get_paint_bounds(id);
+    }
+
+    /**
+     * Run many per-node geometry edits (transform, resize, move) as one batch.
+     * Each edit alone re-measures every group above it, so N members of one
+     * group cost N × O(N); in here each group is measured once, at the end.
+     * Inside `fn` a GROUP's bounds are therefore stale — a leaf's are not.
+     */
+    batchTransforms(fn: () => void): void {
+        this.engine!.begin_batch();
+        try {
+            fn();
+        } finally {
+            this.engine!.end_batch();
+        }
     }
 
     isNodeDirty(id: number): boolean {
@@ -1351,6 +1414,15 @@ export class WasmScene {
         this.engine!.set_node_transform_components(copyId, local);
     }
 
+    /** After duplicating several nodes one at a time, make copied text flow along
+     *  the copy of its path. `pairs` is `[original, copy]`. Caller owns the undo
+     *  step, as with `fileCopyBesideOriginal`. */
+    relinkCopies(pairs: [number, number][]) {
+        this.engine!.relink_copies(JSON.stringify(pairs));
+        this._textPathsLoaded = false;
+        this._markersLoaded = false;
+    }
+
     /** Cut: lift the nodes out of the document into the engine's clipboard,
      *  where paste can still reach them. See `Engine::cut_nodes`. */
     cutNodes(ids: number[] | Uint32Array): number {
@@ -1385,27 +1457,26 @@ export class WasmScene {
     /** Remove multiple nodes in a single history snapshot. */
     removeNodes(ids: number[] | Uint32Array) {
         this.saveHistory();
-        for (const id of ids) {
-            this.engine!.remove_node(id);
-        }
+        this.engine!.remove_nodes(JSON.stringify(Array.from(ids)));
         this.invalidateCache();
         this.autosave?.trigger();
     }
 
     /** Replace a set of nodes with a single path node (used by boolean ops).
      *  All mutations land in ONE history snapshot so a single undo restores
-     *  the originals. Returns the new node's id. */
+     *  the originals. The path takes the place of the topmost node it replaces —
+     *  same parent, same depth in the stack. Returns the new node's id. */
     replaceNodesWithPath(
         ids: number[] | Uint32Array,
         subpathsJson: string,
         styleJson: string | null,
     ): number {
         this.saveHistory();
+        const { parent, index } = this.placeOf(ids);
         this.engine!.clear_selection();
-        for (const id of ids) {
-            this.engine!.remove_node(id);
-        }
+        this.engine!.remove_nodes(JSON.stringify(Array.from(ids)));
         const newId = this.engine!.add_path(subpathsJson);
+        this.engine!.reorder_nodes(JSON.stringify([newId]), parent ?? undefined, index);
         if (styleJson) {
             this.engine!.set_node_style(newId, styleJson);
         }
@@ -1415,7 +1486,29 @@ export class WasmScene {
         return newId;
     }
 
-    /** Group the given node ids. Accepts any array-like (including the
+    /** Where something standing in for `ids` belongs once they are gone: in
+     *  their shared parent (or at the root, when they have none in common), just
+     *  above whatever was beneath the topmost of them. */
+    private placeOf(ids: number[] | Uint32Array): { parent: number | null; index: number } {
+        const gone = new Set<number>(ids);
+        const parents = new Set(Array.from(gone, (id) => this.getNodeParent(id)));
+        const shared = parents.size === 1 ? [...parents][0] : -1;
+        const parent = shared >= 0 ? shared : null;
+        let top = this.sortByPaintOrder(ids).at(-1) ?? -1;
+        while (top >= 0 && this.getNodeParent(top) !== shared) {
+            const up = this.getNodeParent(top);
+            if (up < 0) break;
+            top = up;
+        }
+        const siblings = Array.from(
+            parent === null ? this.getRootNodes() : this.getNodeChildren(parent),
+        );
+        const upTo = siblings.slice(0, siblings.indexOf(top) + 1);
+        return { parent, index: upTo.filter((id) => !gone.has(id)).length };
+    }
+
+    /** Group the given node ids, stacked in the order given. For a selection,
+     *  which is in the order things were clicked, use `groupSelected`. Accepts any array-like (including the
      *  Uint32Array that get_selection() returns — JSON.stringify on a typed
      *  array would produce an object, not an array, so normalize here). */
     groupNodes(ids: number[] | Uint32Array): number {
@@ -1425,6 +1518,11 @@ export class WasmScene {
         this.invalidateCache();
         this.autosave?.trigger();
         return groupId;
+    }
+
+    /** Group a selection without disturbing how its members are stacked. */
+    groupSelected(ids: number[] | Uint32Array): number {
+        return this.groupNodes(this.sortByPaintOrder(ids));
     }
 
     ungroupNode(id: number) {
@@ -1735,7 +1833,11 @@ export class WasmScene {
      * `null` (as opposed to empty) means an operand isn't path-convertible at
      * all — e.g. text — and there is nothing to group, so that still returns -1.
      */
-    makeBooleanGroup(ck: CanvasKit, ids: number[], op: BoolOp): number {
+    makeBooleanGroup(ck: CanvasKit, selected: number[], op: BoolOp): number {
+        // A member selected along with its group is already in there. Bottom
+        // first, so Subtract cuts the shapes in front out of the one behind
+        // whichever was clicked first.
+        const ids = this.sortByPaintOrder(this.dedupSelection(selected));
         if (ids.length < 2) return -1;
         // Compute the outline BEFORE grouping — operand world geometry is
         // unchanged by grouping, and we need the bottom node's style.
@@ -1799,8 +1901,6 @@ export class WasmScene {
         const styleJson = styleData
             ? JSON.stringify({ ...styleData, fill_rule: res.fillRule })
             : null;
-        // replaceNodesWithPath removes the group (and its children recursively)
-        // and adds one path at root carrying the world-space outline.
         return this.replaceNodesWithPath([groupId], JSON.stringify(res.subpaths), styleJson);
     }
 
@@ -1819,9 +1919,12 @@ export class WasmScene {
         }
         if (!ids.length) return;
         for (const id of ids) this.recomputeBooleanGroup(ck, id);
-        // Derived-cache refresh, not a user edit: clear render caches so the new
-        // outline is drawn, but don't advance history/dirty state.
-        this.invalidateCache(false);
+        // Derived-cache refresh, not a user edit: have the new outlines drawn, but
+        // don't advance history/dirty state. Only these groups changed, and this
+        // runs on every frame that drags an operand, so nothing else is dropped.
+        this._sceneDataDirty = true;
+        this._cachedSceneData = null;
+        this.renderer?.invalidateNodeCaches(ids);
     }
 
     /** Recompute one Boolean Group's cached outline from its current children. */
@@ -1855,6 +1958,10 @@ export class WasmScene {
     }
 
     convertToPath(id: number): boolean {
+        // Only a rect or an ellipse converts. Asking about anything else is not
+        // an edit, so it must not cost an undo step — or the redo stack.
+        const type = this.getNodeType(id);
+        if (type !== 1 && type !== 2) return false;
         this.saveHistory();
         const converted = this.engine!.convert_to_path(id);
         if (converted) {
@@ -1910,17 +2017,14 @@ export class WasmScene {
      * one node moved so an invalid drop leaves no dead undo step.
      */
     reorderNodes(nodeIds: number[], newParent: number | null, index: number): number {
-        const snapshot = this._inTransaction ? null : this.engine!.serialize_scene();
+        const snapshot = this._inTransaction ? null : this.serializeScene();
         const moved = this.engine!.reorder_nodes(
             JSON.stringify(nodeIds),
             newParent ?? undefined,
             index,
         );
         if (moved > 0) {
-            if (snapshot !== null) {
-                this.history!.push_state(snapshot);
-                this.pushContext();
-            }
+            if (snapshot !== null) this.pushState(snapshot);
             this.invalidateCache();
             this.autosave?.trigger();
         }

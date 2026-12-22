@@ -6,13 +6,13 @@ import type { DocumentManager } from './document_manager';
 import { computeEqualSpacing } from './equal_spacing';
 import { adoptEmbeddedFonts, FileIO } from './file_io';
 import type { FileService } from './file_service';
-import { DEFAULT_TEXT_FONT, ensureFontCSS, loadGoogleFontData } from './fonts';
+import { DEFAULT_TEXT_FONT, ensureFontCSS, loadGoogleFontData, onFontLoaded } from './fonts';
 import type { GuideHit, GuidesController } from './guides';
 import { TOOL_BINDINGS } from './keybindings';
-import { parseLoadResult } from './load_status';
+import { parseLoadResult, reportLoadFailure } from './load_status';
 import type { MeshEditController } from './mesh_edit';
 import { offsetPath } from './offset_path';
-import { outlineStroke } from './outline_stroke';
+import { duplicateInPlace, outlineStroke } from './outline_stroke';
 import {
     addAnchorPoint,
     findNearestSegment,
@@ -222,6 +222,10 @@ export class InputManager {
         /** Cumulative delta already applied to `contained` this drag. */
         movedDx: number;
         movedDy: number;
+        /** The document before the drag, for Escape. */
+        pre: Uint8Array;
+        /** Whether the pointer has moved, and so an undo step been opened. */
+        begun: boolean;
     } | null = null;
     /** Whether any actual movement happened during a drag. */
     didMove: boolean = false;
@@ -238,6 +242,9 @@ export class InputManager {
      * moved.
      */
     pendingShiftDeselect: number | null = null;
+    /** A handle or guide is held but nothing has moved yet, so its undo step has
+     *  not been pushed. See openGestureStep. */
+    private gestureStepPending = false;
     /** Live preview rect in world coords, read by Renderer each frame. */
     previewRect: { x: number; y: number; w: number; h: number; tool: string } | null = null;
     /** Live line-tool preview (start → end) in world coords, read by Renderer. */
@@ -256,6 +263,10 @@ export class InputManager {
      *  marquee clears the selection that establishes it. */
     private marqueeGroupContext: number | null = null;
     clipboardIds: number[] = [];
+    /** The engine the copied ids belong to. Ids are only unique within one
+     *  document — every document numbers its first shape the same — so ids
+     *  copied in one tab name unrelated shapes in the next. */
+    private clipboardEngine: WasmScene['engine'] = null;
     /** Figma-style artwork clipboard: a frame descriptor plus its contained
      *  top-level node ids, captured on copy. When set, it takes precedence over
      *  `clipboardIds` on paste (and is cleared when plain nodes are copied). */
@@ -276,6 +287,9 @@ export class InputManager {
     moveSnapshot: Uint8Array | null = null;
     /** Original selection IDs captured at drag start. */
     moveOriginalIds: number[] = [];
+    /** The full selection at drag start — wider than `moveOriginalIds`, which
+     *  leaves out locked shapes and members already carried by their group. */
+    private moveSelection: number[] = [];
     /** Union bounds of the selection at move-drag start, used for snapping. */
     moveStartBounds: { x: number; y: number; w: number; h: number } | null = null;
     /** True while an Alt clone-drag has live clones in the scene, so the next
@@ -312,6 +326,8 @@ export class InputManager {
     selectedGuide: GuideHit | null = null;
     /** The ruler guide currently being dragged on the canvas, if any. */
     private draggingGuide: GuideHit | null = null;
+    /** Where that guide was when the drag began, for Escape. */
+    private draggingGuideFrom = 0;
 
     // --- Viewport navigation ---
     /** True while the space bar is held (hand tool). */
@@ -370,6 +386,12 @@ export class InputManager {
     private pointDragPre: Uint8Array | null = null;
     /** True once the in-flight point drag has actually changed geometry. */
     private pointDragChanged = false;
+    /** True once the press has travelled far enough to be a drag. */
+    private pointDragLive = false;
+    /** From the pointer to the anchor or handle it grabbed, in world units. */
+    private pointDragGrab = { x: 0, y: 0 };
+    /** Points already selected when a Shift marquee began — it adds to these. */
+    private marqueeBasePoints: Set<string> = new Set();
 
     // --- Path operation state ---
     /** True when Add Point mode is active (next click on segment adds a point). */
@@ -430,6 +452,12 @@ export class InputManager {
     private nudgeTimer: ReturnType<typeof setTimeout> | null = null;
     /** True while a nudge sequence is in progress (history was already saved at the start). */
     private nudgeInProgress: boolean = false;
+    /** The document and selection as the last nudge left them. A nudge only
+     *  joins the previous one's undo step while neither has changed since. */
+    private nudgeMark = '';
+
+    /** Aborted by dispose(); every page-level listener is tied to its signal. */
+    private readonly disposal = new AbortController();
 
     constructor(canvas: HTMLCanvasElement, scene: WasmScene, ui: UIEngine, renderer: Renderer) {
         this.canvas = canvas;
@@ -444,6 +472,15 @@ export class InputManager {
         // Keep an open inline text overlay glued over the glyphs when the view
         // transform changes (zoom/pan while editing).
         this.renderer.onViewChange(() => this.repositionOverlay?.());
+        // A font arriving re-measures text without touching the document.
+        const unsubscribe = onFontLoaded(() => {
+            this.groupFrameCache = null;
+        });
+        this.disposal.signal.addEventListener('abort', unsubscribe);
+
+        // How near counts as a hit is a distance on the screen. Reads `renderer`
+        // when asked, so it follows a swapped one.
+        this.scene.viewZoom = () => this.renderer.zoom;
 
         // Undo restores the document; these hooks make it restore the MODE the
         // edit was made in as well. See captureModeContext.
@@ -456,6 +493,7 @@ export class InputManager {
     }
 
     init() {
+        const { signal } = this.disposal;
         // Helper: wrap handler to request a render frame after every interaction
         const withRender =
             <E extends Event>(handler: (e: E) => void) =>
@@ -467,55 +505,76 @@ export class InputManager {
         this.canvas.addEventListener(
             'mousedown',
             withRender((e: MouseEvent) => this.onMouseDown(e)),
+            { signal },
         );
         this.canvas.addEventListener(
             'dblclick',
             withRender((e: MouseEvent) => this.onDoubleClick(e)),
+            { signal },
         );
-        this.canvas.addEventListener('contextmenu', (e) => this.onContextMenu(e));
+        this.canvas.addEventListener('contextmenu', (e) => this.onContextMenu(e), { signal });
         // Clear any hover snap-preview guides when the pointer leaves the canvas.
         this.canvas.addEventListener(
             'mouseleave',
             withRender(() => {
                 if (!this.isMouseDown && this.activeSnapGuides.length) this.activeSnapGuides = [];
             }),
+            { signal },
         );
         window.addEventListener(
             'mousemove',
             withRender((e: MouseEvent) => this.onMouseMove(e)),
+            { signal },
         );
         window.addEventListener(
             'mouseup',
             withRender((e: MouseEvent) => this.onMouseUp(e)),
+            { signal },
         );
         window.addEventListener(
             'keydown',
             withRender((e: KeyboardEvent) => this.onKeyDown(e)),
+            { signal },
         );
         window.addEventListener(
             'keyup',
             withRender((e: KeyboardEvent) => this.onKeyUp(e)),
+            { signal },
         );
         window.addEventListener(
             'wheel',
             withRender((e: WheelEvent) => this.onWheel(e)),
-            { passive: false, capture: true },
+            { passive: false, capture: true, signal },
         );
 
         // Import .svg / .dadaki files by dropping them onto the canvas area
         const dropTarget = document.getElementById('canvas-container') ?? this.canvas;
-        dropTarget.addEventListener('dragover', (e) => {
-            e.preventDefault();
-            if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy';
-        });
-        dropTarget.addEventListener('drop', (e) => {
-            this.onFileDrop(e).catch(console.error);
-        });
+        dropTarget.addEventListener(
+            'dragover',
+            (e) => {
+                e.preventDefault();
+                if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy';
+            },
+            { signal },
+        );
+        dropTarget.addEventListener(
+            'drop',
+            (e) => {
+                this.onFileDrop(e).catch(console.error);
+            },
+            { signal },
+        );
 
         // Safari pinch-to-zoom prevention (page zoom would fight canvas zoom)
-        window.addEventListener('gesturestart', (e) => e.preventDefault(), { capture: true });
-        window.addEventListener('gesturechange', (e) => e.preventDefault(), { capture: true });
-        window.addEventListener('gestureend', (e) => e.preventDefault(), { capture: true });
+        window.addEventListener('gesturestart', (e) => e.preventDefault(), {
+            capture: true,
+            signal,
+        });
+        window.addEventListener('gesturechange', (e) => e.preventDefault(), {
+            capture: true,
+            signal,
+        });
+        window.addEventListener('gestureend', (e) => e.preventDefault(), { capture: true, signal });
 
         // The canvas client rect is read on every mousemove/wheel (pointer →
         // world mapping). getBoundingClientRect forces layout when anything
@@ -525,20 +584,40 @@ export class InputManager {
         // or scrolling anywhere in the page. Every mousedown also re-reads it,
         // so a gesture can never start against a stale rect.
         if (typeof ResizeObserver !== 'undefined') {
-            new ResizeObserver(() => {
+            const observer = new ResizeObserver(() => {
                 this._canvasRect = null;
-            }).observe(this.canvas);
+            });
+            observer.observe(this.canvas);
+            signal.addEventListener('abort', () => observer.disconnect());
         }
-        window.addEventListener('resize', () => {
-            this._canvasRect = null;
-        });
+        window.addEventListener(
+            'resize',
+            () => {
+                this._canvasRect = null;
+            },
+            { signal },
+        );
         window.addEventListener(
             'scroll',
             () => {
                 this._canvasRect = null;
             },
-            { capture: true, passive: true },
+            { capture: true, passive: true, signal },
         );
+    }
+
+    /** Let go of the page: every listener and subscription taken out above. An
+     *  editor that has been closed must not go on answering the keyboard. Call
+     *  while the document is still there — open text is committed to it. */
+    dispose() {
+        if (this.disposal.signal.aborted) return;
+        this.commitActiveTextEdit();
+        this.disposal.abort();
+        this.repositionOverlay = null;
+        if (this.nudgeTimer !== null) clearTimeout(this.nudgeTimer);
+        this.nudgeTimer = null;
+        this.scene.historyContext = null;
+        this.scene.viewZoom = () => 1;
     }
 
     /** Import dropped files: .svg content is centered at the drop point and
@@ -550,66 +629,90 @@ export class InputManager {
         if (files.length === 0 || !this.scene.engine) return;
         const dropWorld = this.getPos(e);
 
+        // Reading a file takes time, and the user may switch documents meanwhile.
+        // The files were dropped on this one.
+        const target = this.scene.engine;
+        const stillHere = () => {
+            if (this.scene.engine !== target) {
+                throw new Error('Another document was opened before the import finished.');
+            }
+        };
+
         for (const file of files) {
-            const name = file.name.toLowerCase();
-            if (name.endsWith('.svg')) {
-                const text = await file.text();
-                // parseSVG rasterizes patterns (async) then runs the import as ONE
-                // undo step; the afterImport callback runs inside that transaction.
-                await this.ui.parseSVG(text, (newRoots) => {
-                    // Center the imported nodes at the drop point and select them
-                    if (newRoots.length === 0) return;
-                    let minX = Infinity,
-                        minY = Infinity,
-                        maxX = -Infinity,
-                        maxY = -Infinity;
-                    for (const id of newRoots) {
-                        const b = this.scene.getNodeBounds(id);
-                        minX = Math.min(minX, b[0]);
-                        minY = Math.min(minY, b[1]);
-                        maxX = Math.max(maxX, b[2]);
-                        maxY = Math.max(maxY, b[3]);
+            try {
+                const name = file.name.toLowerCase();
+                if (name.endsWith('.svg')) {
+                    const text = await file.text();
+                    stillHere();
+                    // parseSVG rasterizes patterns (async) then runs the import as ONE
+                    // undo step; the afterImport callback runs inside that transaction.
+                    await this.ui.parseSVG(text, (newRoots) => {
+                        // Center the imported nodes at the drop point and select them
+                        if (newRoots.length === 0) return;
+                        let minX = Infinity,
+                            minY = Infinity,
+                            maxX = -Infinity,
+                            maxY = -Infinity;
+                        for (const id of newRoots) {
+                            const b = this.scene.getNodeBounds(id);
+                            minX = Math.min(minX, b[0]);
+                            minY = Math.min(minY, b[1]);
+                            maxX = Math.max(maxX, b[2]);
+                            maxY = Math.max(maxY, b[3]);
+                        }
+                        if (minX < maxX && minY < maxY) {
+                            const dx = dropWorld.x - (minX + maxX) / 2;
+                            const dy = dropWorld.y - (minY + maxY) / 2;
+                            for (const id of newRoots) this.scene.engine!.move_node(id, dx, dy);
+                        }
+                        this.scene.engine!.clear_selection();
+                        for (const id of newRoots) this.scene.selectNode(id, true);
+                    });
+                } else if (name.endsWith('.dadaki')) {
+                    const bytes = new Uint8Array(await file.arrayBuffer());
+                    stillHere();
+                    this.scene.saveMoveHistory(); // snapshot current doc so the drop is undoable
+                    const result = parseLoadResult(this.scene.engine.load_document(bytes));
+                    FileIO.announce(result, file.name);
+                    if (result.ok) {
+                        void adoptEmbeddedFonts(this.scene.engine);
+                        this.scene.renderer?.clearImageCache(); // ids may map to new bytes
+                        this.clipboardIds = []; // ...and the copied ones to new shapes
+                        this.artboardClipboard = null;
                     }
-                    if (minX < maxX && minY < maxY) {
-                        const dx = dropWorld.x - (minX + maxX) / 2;
-                        const dy = dropWorld.y - (minY + maxY) / 2;
-                        for (const id of newRoots) this.scene.engine!.move_node(id, dx, dy);
-                    }
-                    this.scene.engine!.clear_selection();
-                    for (const id of newRoots) this.scene.selectNode(id, true);
-                });
-            } else if (name.endsWith('.dadaki')) {
-                const bytes = new Uint8Array(await file.arrayBuffer());
-                this.scene.saveMoveHistory(); // snapshot current doc so the drop is undoable
-                const result = parseLoadResult(this.scene.engine.load_document(bytes));
-                FileIO.announce(result, file.name);
-                if (result.ok) {
-                    void adoptEmbeddedFonts(this.scene.engine);
-                    this.scene.renderer?.clearImageCache(); // ids may map to new bytes
+                } else if (
+                    file.type.startsWith('image/') ||
+                    /\.(png|jpe?g|gif|webp|bmp)$/.test(name)
+                ) {
+                    const bytes = new Uint8Array(await file.arrayBuffer());
+                    // Natural pixel size (fallback to a square if decode fails).
+                    const bmp = await createImageBitmap(file).catch(() => null);
+                    stillHere();
+                    let w = bmp?.width ?? 200;
+                    let h = bmp?.height ?? 200;
+                    bmp?.close?.();
+                    // Cap to 50% of the document so huge photos don't fill the canvas.
+                    const docW = this.scene.engine.get_document_width();
+                    const docH = this.scene.engine.get_document_height();
+                    const scale = Math.min(1, (docW * 0.5) / w, (docH * 0.5) / h);
+                    w *= scale;
+                    h *= scale;
+                    const id = this.scene.placeImage(
+                        bytes,
+                        file.type || 'image/png',
+                        dropWorld.x,
+                        dropWorld.y,
+                        w,
+                        h,
+                    );
+                    this.scene.engine.clear_selection();
+                    this.scene.selectNode(id, false);
                 }
-            } else if (file.type.startsWith('image/') || /\.(png|jpe?g|gif|webp|bmp)$/.test(name)) {
-                const bytes = new Uint8Array(await file.arrayBuffer());
-                // Natural pixel size (fallback to a square if decode fails).
-                const bmp = await createImageBitmap(file).catch(() => null);
-                let w = bmp?.width ?? 200;
-                let h = bmp?.height ?? 200;
-                bmp?.close?.();
-                // Cap to 50% of the document so huge photos don't fill the canvas.
-                const docW = this.scene.engine.get_document_width();
-                const docH = this.scene.engine.get_document_height();
-                const scale = Math.min(1, (docW * 0.5) / w, (docH * 0.5) / h);
-                w *= scale;
-                h *= scale;
-                const id = this.scene.placeImage(
-                    bytes,
-                    file.type || 'image/png',
-                    dropWorld.x,
-                    dropWorld.y,
-                    w,
-                    h,
+            } catch (err) {
+                console.error('[input] dropped file failed:', err);
+                reportLoadFailure(
+                    `“${file.name}” could not be imported.\n\n(${(err as Error).message})`,
                 );
-                this.scene.engine.clear_selection();
-                this.scene.selectNode(id, false);
             }
         }
 
@@ -622,11 +725,12 @@ export class InputManager {
     onContextMenu(e: MouseEvent) {
         e.preventDefault();
         const pos = this.getPos(e);
-        const hitId = this.scene.hitTestGrouped(pos.x, pos.y);
+        // Same depth as a left click: inside an entered group the menu is about
+        // the member under the cursor, not the whole group.
+        const hitId = this.getTargetIdForHit(pos);
         if (hitId !== undefined) {
             // Select the element if not already selected
-            const currentSel = this.scene.engine!.get_selection();
-            if (!currentSel.includes(hitId)) {
+            if (!this.selectionCovers(pos)) {
                 this.scene.selectNode(hitId, false);
                 this.ui.syncWithSelection();
                 this.ui.updateLayerList();
@@ -637,6 +741,18 @@ export class InputManager {
         } else {
             this.ui.hideContextMenu();
         }
+    }
+
+    /** True when what is under `pos` is selected, at whatever depth it was
+     *  picked — a ⌘-clicked member counts, and so does a group around it. */
+    private selectionCovers(pos: { x: number; y: number }): boolean {
+        const selection = this.scene.engine!.get_selection();
+        let id = this.scene.hitTest(pos.x, pos.y) ?? -1;
+        while (id >= 0) {
+            if (selection.includes(id)) return true;
+            id = this.scene.getNodeParent(id);
+        }
+        return false;
     }
 
     handleContextMenuAction(action: string) {
@@ -815,11 +931,18 @@ export class InputManager {
 
     /** Enter path edit mode on a node. Converts Rect/Ellipse to Path first if needed. */
     enterPathEditMode(nodeId: number) {
+        // Locked artwork is inert, node editing included.
+        if (this.scene.isLockedInTree(nodeId)) return;
         // Convert non-path geometry to path
         const geometry = this.scene.getNodeGeometry(nodeId);
         if (!geometry) return;
 
         if (!geometry.Path) {
+            // Only primitives have an outline to convert. A group (a Boolean
+            // Group is one, and is clicked as a whole) carries a placeholder
+            // rect that would otherwise be converted in its place.
+            const type = this.scene.getNode(nodeId)?.node_type;
+            if (type !== 'Rect' && type !== 'Ellipse') return;
             // Convert rect/ellipse/etc. to editable path
             this.scene.convertToPath(nodeId);
         }
@@ -864,6 +987,16 @@ export class InputManager {
             return null;
         }
         return this.editingNodeId;
+    }
+
+    /** The document was replaced underneath us by a collaborator's version: carry
+     *  on from what it holds now, and leave a path or group that is gone. */
+    adoptReplacedDocument() {
+        if (this.editingNodeId !== null) this.refreshEditingGeometry();
+        if (this.enteredGroup !== null && this.scene.getNodeType(this.enteredGroup) === undefined) {
+            this.enteredGroup = null;
+        }
+        this.groupFrameCache = null;
     }
 
     /** Re-read the edited path's geometry and transform from the document.
@@ -914,6 +1047,19 @@ export class InputManager {
     private beginPointDrag() {
         this.pointDragPre = this.scene.serializeScene();
         this.pointDragChanged = false;
+        this.pointDragLive = false;
+        // Handles are grabbed from up to 8px away. Keep that offset, or the
+        // point jumps to the cursor the moment the drag begins. A handle being
+        // pulled OUT of its anchor starts from nothing, so it has none.
+        this.pointDragGrab = { x: 0, y: 0 };
+        const p = this.editingPoints?.[this.draggingSubpathIndex]?.points[this.draggingPointIndex];
+        const t = this.editingTransform;
+        const type = this.draggingHandleType;
+        if (!p || !t || !type || this.convertingAnchor) return;
+        const [lx, ly] = type === 'anchor' ? [p.x, p.y] : p[type];
+        const [wx, wy] = this.penLocalToWorld(t, lx, ly);
+        this.pointDragGrab = { x: wx - this.startPos.x, y: wy - this.startPos.y };
+        if (type === 'anchor') this.snap.begin(this.scene, [this.editingNodeId!]);
     }
 
     /** Close the gesture: push its single undo step and commit the geometry if
@@ -1060,6 +1206,10 @@ export class InputManager {
         }
     }
 
+    /** Keys that still mean something while a drag is in flight: the modifiers,
+     *  Space, and Escape to call it off. */
+    static readonly GESTURE_KEYS = new Set(['Alt', 'Shift', 'Meta', 'Control', ' ', 'Escape']);
+
     onKeyDown(e: KeyboardEvent) {
         // Typing in a field belongs to the field: plain letters are text, not
         // tool shortcuts, and Delete edits the value rather than the selection.
@@ -1106,6 +1256,19 @@ export class InputManager {
         // Alt/Shift pressed mid-drag must reapply the transform immediately.
         this.reapplyDragForModifiers(e);
 
+        // A drag in flight owns the document: every frame restores its starting
+        // snapshot and applies itself again. A command run in between is undone
+        // by the next frame (a shape deleted mid-resize came straight back) or
+        // leaves the drag moving something that is gone, so commands wait for
+        // the mouse. ⌘Z is the exception — it can only mean the drag itself.
+        if (this.gestureInFlight() && !InputManager.GESTURE_KEYS.has(e.key)) {
+            e.preventDefault();
+            if ((e.metaKey || e.ctrlKey) && !e.shiftKey && e.key.toLowerCase() === 'z') {
+                this.cancelGesture();
+            }
+            return;
+        }
+
         // ⌥ turns the bucket into an eyedropper, and you hold it with the mouse
         // STILL — so the cursor has to change on the keypress, not on the next
         // mouse move. Same for ⇧ (edge mode) and ⌘ (erase).
@@ -1139,6 +1302,10 @@ export class InputManager {
             }
             return;
         }
+
+        // Letters are compared in lower case: with Shift or Caps Lock down most
+        // platforms report 'Z', and ⇧⌘Z has to be a redo there too.
+        const key = e.key.toLowerCase();
 
         // ─── ⌘/⌥ action chords ──────────────────────────────────────────────
         // Grouped here so every modifier collision is visible at once. macOS
@@ -1217,11 +1384,17 @@ export class InputManager {
         }
 
         // Cmd+A: select all top-level nodes (skips locked/hidden)
-        if ((e.metaKey || e.ctrlKey) && e.key === 'a') {
+        if ((e.metaKey || e.ctrlKey) && key === 'a') {
             e.preventDefault();
+            this.selectedGuide = null;
+            // "All" is everything a click could reach: inside a group you have
+            // entered, that is its members.
+            const context = this.currentGroupContext();
+            const all =
+                context === null ? this.scene.getRootNodes() : this.scene.getNodeChildren(context);
             this.scene.engine!.clear_selection();
-            for (const id of this.scene.getRootNodes()) {
-                if (this.scene.getNodeLocked(id) || !this.scene.getNodeVisible(id)) continue;
+            for (const id of all) {
+                if (this.scene.isLockedInTree(id) || !this.scene.isVisibleInTree(id)) continue;
                 this.scene.selectNode(id, true);
             }
             this.ui.syncWithSelection();
@@ -1358,7 +1531,9 @@ export class InputManager {
                 // nothing here once the path is empty, which is the safe answer
                 // — the destructive reading is never what someone drawing meant.
                 this.undoLastPenPoint();
-            } else if (this.selectedGuide) {
+            } else if (this.selectedGuide && this.scene.getSelection().length === 0) {
+                // Picking a guide clears the selection, so shapes selected now
+                // were selected since (from the Objects panel, say).
                 this.deleteSelectedGuide();
             } else if (this.editingNodeId !== null && this.selectedPoints.size > 0) {
                 this.deleteSelectedPoints();
@@ -1407,7 +1582,7 @@ export class InputManager {
 
         // Undo: Cmd+Z / Ctrl+Z. While the pen is mid-path, undo peels back the
         // anchor you just placed rather than reaching into document history.
-        if ((e.metaKey || e.ctrlKey) && e.key === 'z' && !e.shiftKey) {
+        if ((e.metaKey || e.ctrlKey) && key === 'z' && !e.shiftKey) {
             e.preventDefault();
             if (this.undoLastPenPoint()) return;
             // Node editing is NOT torn down here: scene.undo() restores the
@@ -1419,7 +1594,7 @@ export class InputManager {
         }
 
         // Redo: Cmd+Shift+Z / Ctrl+Shift+Z
-        if ((e.metaKey || e.ctrlKey) && e.key === 'z' && e.shiftKey) {
+        if ((e.metaKey || e.ctrlKey) && key === 'z' && e.shiftKey) {
             e.preventDefault();
             if (this.redoLastPenPoint()) return;
             this.scene.redo();
@@ -1428,28 +1603,28 @@ export class InputManager {
         }
 
         // Save: Cmd+S / Ctrl+S
-        if ((e.metaKey || e.ctrlKey) && e.key === 's' && !e.shiftKey) {
+        if ((e.metaKey || e.ctrlKey) && key === 's' && !e.shiftKey) {
             e.preventDefault();
             this.fileService?.saveActive().catch(console.error);
         }
 
         // Save As: Cmd+Shift+S / Ctrl+Shift+S
-        if ((e.metaKey || e.ctrlKey) && e.key === 's' && e.shiftKey) {
+        if ((e.metaKey || e.ctrlKey) && key === 's' && e.shiftKey) {
             e.preventDefault();
             this.fileService?.saveActiveAs().catch(console.error);
         }
 
         // Create Outlines: Cmd+Shift+O / Ctrl+Shift+O (selected text nodes → paths)
-        if ((e.metaKey || e.ctrlKey) && e.shiftKey && (e.key === 'o' || e.key === 'O')) {
+        if ((e.metaKey || e.ctrlKey) && e.shiftKey && key === 'o') {
             e.preventDefault();
             const textIds = Array.from(this.scene.engine!.get_selection()).filter(
                 (id) => this.scene.getNode(id)?.node_type === 'Text',
             );
-            for (const id of textIds) void this.createOutlines(id);
+            void this.createOutlines(...textIds);
         }
 
         // Open (in a new tab): Cmd+O / Ctrl+O
-        if ((e.metaKey || e.ctrlKey) && e.key === 'o' && !e.shiftKey) {
+        if ((e.metaKey || e.ctrlKey) && key === 'o' && !e.shiftKey) {
             e.preventDefault();
             if (this.documentManager) this.documentManager.openFromPicker().catch(console.error);
             else this.fileService?.openIntoActive().catch(console.error);
@@ -1459,7 +1634,7 @@ export class InputManager {
         if (
             (e.metaKey || e.ctrlKey) &&
             e.altKey &&
-            (e.key === 'n' || e.key === 'ñ' || e.code === 'KeyN')
+            (key === 'n' || e.key === 'ñ' || e.code === 'KeyN')
         ) {
             e.preventDefault();
             this.documentManager?.create();
@@ -1483,7 +1658,7 @@ export class InputManager {
         }
 
         // Export: Cmd+Shift+E / Ctrl+Shift+E — opens the export dialog.
-        if ((e.metaKey || e.ctrlKey) && e.key === 'e' && e.shiftKey) {
+        if ((e.metaKey || e.ctrlKey) && key === 'e' && e.shiftKey) {
             e.preventDefault();
             if (this.openExportDialog) this.openExportDialog();
             else this.ui.exportSVG();
@@ -1491,35 +1666,7 @@ export class InputManager {
 
         // Escape: cancel in-flight drag → unfocus gradient stop → exit path edit → exit group → deselect
         if (e.key === 'Escape') {
-            if (this.isMouseDown && this.gradientDragActive) {
-                this.gradientDragActive = false;
-                this.isMouseDown = false; // swallow the drag; onMouseUp early-returns
-                this.ui.gradientEdit.cancelDrag();
-                this.ui.syncWithSelection();
-                return;
-            }
-            if (this.isMouseDown && this.meshDragActive) {
-                this.meshDragActive = false;
-                this.renderer.meshDraftMode = false;
-                this.isMouseDown = false; // swallow the drag; onMouseUp early-returns
-                this.ui.meshEdit.cancelDrag();
-                this.ui.syncWithSelection();
-                this.renderer.requestRender();
-                return;
-            }
-            if (
-                this.isMouseDown &&
-                (this.moveSnapshot ||
-                    this.resizeSnapshot ||
-                    this.rotateSnapshot ||
-                    this.previewRect ||
-                    this.previewLine ||
-                    this.pencilPoints ||
-                    this.marqueeRect)
-            ) {
-                this.cancelActiveDrag();
-                return;
-            }
+            if (this.cancelGesture()) return;
             if (this.ui.gradientEdit.stopFocused) {
                 this.ui.gradientEdit.stopFocused = false;
                 return;
@@ -1603,13 +1750,13 @@ export class InputManager {
         }
 
         // Cmd+D / Ctrl+D: duplicate selected nodes
-        if ((e.metaKey || e.ctrlKey) && e.key === 'd') {
+        if ((e.metaKey || e.ctrlKey) && key === 'd') {
             e.preventDefault();
             this.duplicateSelection();
         }
 
         // Cmd+E / Ctrl+E: flatten selection
-        if ((e.metaKey || e.ctrlKey) && e.key === 'e' && !e.shiftKey) {
+        if ((e.metaKey || e.ctrlKey) && key === 'e' && !e.shiftKey) {
             e.preventDefault();
             void this.flattenSelection();
         }
@@ -1650,9 +1797,7 @@ export class InputManager {
             // Objects panel — that is how you unlock it — and every other
             // gesture already refuses to touch it there, but the arrow keys
             // moved it: the one way to shove a locked shape around by accident.
-            const selection = Array.from(this.scene.engine!.get_selection()).filter(
-                (id) => !this.scene.isLockedInTree(id),
-            );
+            const selection = this.movableSelection();
             if (selection.length > 0) {
                 e.preventDefault();
                 const step = e.shiftKey ? 10 : 1;
@@ -1664,7 +1809,7 @@ export class InputManager {
                 if (e.key === 'ArrowDown') dy = step;
 
                 // Save history only at the START of a nudge sequence
-                if (!this.nudgeInProgress) {
+                if (!this.nudgeInProgress || this.nudgeMark !== this.currentNudgeMark()) {
                     this.scene.saveMoveHistory();
                     this.nudgeInProgress = true;
                 }
@@ -1688,13 +1833,14 @@ export class InputManager {
                 // batches so a large selection stays linear rather than
                 // re-unioning each shared group ancestor once per node.
                 this.scene.moveNodesWorld(selection, dx, dy);
+                this.nudgeMark = this.currentNudgeMark();
                 this.ui.syncWithSelection();
             }
         }
 
         // Cmd+C: Copy — a selected artwork copies as a frame + its contents,
         // otherwise the selected nodes.
-        if ((e.metaKey || e.ctrlKey) && e.key === 'c') {
+        if ((e.metaKey || e.ctrlKey) && key === 'c') {
             const abId = this.renderer.selectedArtboardId;
             const ab =
                 abId !== null ? this.scene.getArtboards().find((a) => a.id === abId) : undefined;
@@ -1708,9 +1854,12 @@ export class InputManager {
                 // Back-to-front, not click order — paste re-creates them one at
                 // a time on top of the stack, so the copy order IS the copies'
                 // z-order (see WasmScene.sortByPaintOrder).
-                this.clipboardIds = this.scene.sortByPaintOrder(this.scene.engine!.get_selection());
+                this.clipboardIds = this.scene.sortByPaintOrder(
+                    this.scene.dedupSelection(this.scene.getSelection()),
+                );
                 this.artboardClipboard = null;
             }
+            this.clipboardEngine = this.scene.engine;
             this.cutPending = false;
         }
 
@@ -1718,8 +1867,8 @@ export class InputManager {
         // deleted the originals would leave paste with nothing to duplicate —
         // the engine lifts the subtrees out of the document instead and keeps
         // them (Engine::cut_nodes).
-        if ((e.metaKey || e.ctrlKey) && e.key === 'x' && !e.altKey) {
-            const sel = this.scene.sortByPaintOrder(this.scene.engine!.get_selection());
+        if ((e.metaKey || e.ctrlKey) && key === 'x' && !e.altKey) {
+            const sel = this.scene.sortByPaintOrder(this.movableSelection());
             if (sel.length > 0) {
                 e.preventDefault();
                 this.scene.cutNodes(sel);
@@ -1741,6 +1890,10 @@ export class InputManager {
             if (this.cutPending && this.scene.hasClipboard()) {
                 e.preventDefault();
                 this.pasteCut(inPlace);
+            } else if (this.clipboardEngine !== this.scene.engine) {
+                // Copied in another document. The ids mean nothing here — or
+                // worse, name different shapes — so there is nothing to paste.
+                e.preventDefault();
             } else if (this.artboardClipboard) {
                 e.preventDefault();
                 this.pasteArtboard(inPlace);
@@ -1751,13 +1904,13 @@ export class InputManager {
         }
 
         // Cmd+G: Group
-        if ((e.metaKey || e.ctrlKey) && e.key === 'g' && !e.shiftKey) {
+        if ((e.metaKey || e.ctrlKey) && key === 'g' && !e.shiftKey) {
             e.preventDefault();
             this.groupSelection();
         }
 
         // Cmd+Shift+G: Ungroup
-        if ((e.metaKey || e.ctrlKey) && e.key === 'g' && e.shiftKey) {
+        if ((e.metaKey || e.ctrlKey) && key === 'g' && e.shiftKey) {
             e.preventDefault();
             this.ungroupSelection();
         }
@@ -1770,6 +1923,24 @@ export class InputManager {
                 this.makeLivePaintGroup();
             }
         }
+    }
+
+    /** The selected shapes a move applies to: not the locked ones, and not a
+     *  member whose group is selected too — the group already carries it, so it
+     *  would travel twice as far. */
+    private movableSelection(): number[] {
+        return this.topmostSelection().filter((id) => !this.scene.isLockedInTree(id));
+    }
+
+    /** The selection without members whose group is selected too. Anything that
+     *  acts on whole shapes reaches those through the group, and would otherwise
+     *  do it to them twice. */
+    private topmostSelection(): number[] {
+        return Array.from(this.scene.dedupSelection(this.scene.getSelection()));
+    }
+
+    private currentNudgeMark(): string {
+        return `${this.scene.changeCounter}|${this.scene.getSelection().join()}`;
     }
 
     /** Commit (close) the active inline text overlay, if one is open. Safe to
@@ -1991,6 +2162,61 @@ export class InputManager {
         this.renderer.requestRender();
     }
 
+    /** True while the held mouse button is dragging something: artwork, a handle,
+     *  an anchor, a guide, a frame, or the outline of a new shape. */
+    gestureInFlight(): boolean {
+        return (
+            this.isMouseDown &&
+            !!(
+                this.gradientDragActive ||
+                this.meshDragActive ||
+                this.moveSnapshot ||
+                this.resizeSnapshot ||
+                this.rotateSnapshot ||
+                this.cornerRadiusDragging ||
+                this.artboardDrag ||
+                this.draggingGuide ||
+                this.pointDragPre ||
+                this.previewRect ||
+                this.previewLine ||
+                this.pencilPoints ||
+                this.marqueeRect
+            )
+        );
+    }
+
+    /** Call off whatever drag is in flight, putting the document back as it was.
+     *  Returns false when there was nothing to cancel. */
+    cancelGesture(): boolean {
+        if (!this.gestureInFlight()) return false;
+        if (this.gradientDragActive) {
+            this.gradientDragActive = false;
+            this.isMouseDown = false; // swallow the drag; onMouseUp early-returns
+            this.ui.gradientEdit.cancelDrag();
+            this.ui.syncWithSelection();
+        } else if (this.meshDragActive) {
+            this.meshDragActive = false;
+            this.renderer.meshDraftMode = false;
+            this.isMouseDown = false; // swallow the drag; onMouseUp early-returns
+            this.ui.meshEdit.cancelDrag();
+            this.ui.syncWithSelection();
+            this.renderer.requestRender();
+        } else {
+            this.cancelActiveDrag();
+        }
+        return true;
+    }
+
+    /** Push the undo step for a handle, frame or guide drag, the first time the
+     *  pointer actually moves. Pressing one and letting go is not an edit, and a
+     *  step pushed for it would throw the redo branch away. */
+    private openGestureStep() {
+        if (!this.gestureStepPending) return;
+        if (this.currentPos.x === this.startPos.x && this.currentPos.y === this.startPos.y) return;
+        this.gestureStepPending = false;
+        this.scene.saveMoveHistory();
+    }
+
     /** Abort the current drag (Esc): restore the pre-drag scene state and
      *  drop all previews. The subsequent mouseup is a no-op because
      *  isMouseDown is already cleared. */
@@ -2009,11 +2235,50 @@ export class InputManager {
         if (this.rotateSnapshot) {
             this.scene.engine!.deserialize_scene(this.rotateSnapshot);
         }
+        if (this.cornerRadiusDragging) {
+            const { nodeId, startRadius } = this.cornerRadiusDragging;
+            const style = this.scene.getNodeStyle(nodeId);
+            if (style) {
+                this.scene.setNodeStyleNoHistory(
+                    nodeId,
+                    JSON.stringify({ ...style, corner_radius: startRadius }),
+                );
+            }
+            this.cornerRadiusDragging = null;
+        }
+        if (this.artboardDrag) {
+            const { pre, begun } = this.artboardDrag;
+            if (begun) this.scene.engine!.deserialize_scene(pre);
+            this.endArtboardDrag();
+        }
+        if (this.draggingGuide) {
+            const { axis, index } = this.draggingGuide;
+            this.scene.setGuide(axis, index, this.draggingGuideFrom);
+            this.draggingGuide = null;
+            this.highlightedGuide = null;
+        }
+        if (this.pointDragPre) {
+            const pre = this.pointDragPre;
+            this.pointDragPre = null;
+            if (this.pointDragChanged) {
+                this.pointDragChanged = false;
+                this.scene.engine!.deserialize_scene(pre);
+                this.refreshEditingGeometry();
+            }
+        }
+        this.draggingHandleType = null;
+        this.draggingPointIndex = -1;
+        this.convertingAnchor = false;
+        this.pendingShiftDeselect = null;
+        this.gestureStepPending = false;
         this.resizeHandleType = null;
         this.resizeStartBounds = null;
         this.resizeTargetIds = [];
         this.resizeSnapshot = null;
         this.liveResizeBounds = null;
+        this.resizeFrame = null;
+        this.resizeLocalBounds = null;
+        this.liveFrame = null;
         this.rotateHandleType = null;
         this.rotateSnapshot = null;
         this.rotateTargetIds = [];
@@ -2315,10 +2580,15 @@ export class InputManager {
         eng.set_artboard_name(newId, `${ab.name} copy`);
         const bg = ab.background;
         eng.set_artboard_background(newId, bg.r, bg.g, bg.b, bg.a);
+        const pairs: [number, number][] = [];
         for (const nid of nodeIds) {
+            // Deleted since it was copied — see pasteNodes.
+            if (this.scene.getNodeType(nid) === undefined) continue;
             const clone = eng.duplicate_node(nid); // has a built-in +20,+20 offset
             eng.move_node(clone, ox - 20, oy - 20); // re-align to exactly (ox, oy)
+            pairs.push([nid, clone]);
         }
+        this.scene.relinkCopies(pairs);
         return newId;
     }
 
@@ -2392,6 +2662,7 @@ export class InputManager {
                 this.ui.collapseSubtreeByDefault(newId);
                 pasted.push(newId);
             }
+            this.scene.relinkCopies(live.map((id, i) => [id, pasted[i]]));
             this.pasteIntoContainer(pasted, container);
             for (const id of pasted) this.scene.selectNode(id, true);
         });
@@ -2443,12 +2714,13 @@ export class InputManager {
             contained,
             movedDx: 0,
             movedDy: 0,
+            pre: this.scene.serializeScene(),
+            begun: false,
         };
         // Snap to other shapes/artboards. Exclude this frame's own edges and its
         // contained shapes (they move with the frame, so snapping to their start
         // positions would fight the drag).
         this.snap.begin(this.scene, contained, id);
-        this.scene.beginGesture(); // coalesce the whole drag into one undo step
     }
 
     private updateArtboardDrag() {
@@ -2456,6 +2728,12 @@ export class InputManager {
         if (!d) return;
         const dx = this.currentPos.x - d.startWorld.x;
         const dy = this.currentPos.y - d.startWorld.y;
+        if (!d.begun) {
+            // Clicking a frame's label only selects it — see openGestureStep.
+            if (dx === 0 && dy === 0) return;
+            d.begun = true;
+            this.scene.beginGesture(); // coalesce the whole drag into one undo step
+        }
         let { x, y, w, h } = d.start;
         const MIN = 1;
         const thr = 8 / this.renderer.zoom;
@@ -2570,6 +2848,8 @@ export class InputManager {
         this.latchDrawContainerTarget();
         this.isMouseDown = true;
         this.didMove = false;
+        this.pendingShiftDeselect = null;
+        this.gestureStepPending = false;
         this._canvasRect = null; // gestures never start against a stale rect
         this.startPos = this.getPos(e);
         this.currentPos = { ...this.startPos };
@@ -2617,8 +2897,9 @@ export class InputManager {
                 // A locked guide can be selected (to unlock/delete) but not dragged.
                 if (!this.guides.isLocked(hit)) {
                     this.draggingGuide = hit;
+                    this.draggingGuideFrom = this.guides.guidePos(hit);
                     this.highlightedGuide = hit;
-                    this.scene.pushHistorySnapshot();
+                    this.gestureStepPending = true;
                     this.canvas.style.cursor = hit.axis === 'x' ? 'col-resize' : 'row-resize';
                 }
                 this.ui.syncWithSelection();
@@ -2677,7 +2958,7 @@ export class InputManager {
                     this.scene.dedupSelection(this.scene.engine!.get_selection()),
                 );
                 // Snapshot scene state so we can restore-then-resize each frame
-                this.resizeSnapshot = this.scene.engine!.serialize_scene();
+                this.resizeSnapshot = this.scene.serializeScene();
                 // Pristine transforms for the fast per-frame reset used when
                 // every target is a group (a group resize only scales the
                 // group's transform, so no full deserialize is needed).
@@ -2698,7 +2979,7 @@ export class InputManager {
                     this.resizeFrame = frame;
                     this.resizeLocalBounds = this.getNodeLocalBounds(this.resizeTargetIds[0]);
                 }
-                this.scene.saveMoveHistory();
+                this.gestureStepPending = true;
                 return;
             }
 
@@ -2713,7 +2994,7 @@ export class InputManager {
                         startRadius: node.style.corner_radius || 0,
                         startPos: { ...this.startPos },
                     };
-                    this.scene.saveMoveHistory();
+                    this.gestureStepPending = true;
                     return;
                 }
             }
@@ -2735,11 +3016,11 @@ export class InputManager {
                         ? this.scene.getNodeTransformComponents(this.rotateTargetIds[0])
                               .rotation_deg
                         : null;
-                this.rotateSnapshot = this.scene.engine!.serialize_scene();
+                this.rotateSnapshot = this.scene.serializeScene();
                 // Pristine transforms for the fast per-frame reset (rotation is
                 // transform-only, so no full deserialize is needed each frame).
                 this.captureGesturePristine(this.rotateTargetIds);
-                this.scene.saveMoveHistory();
+                this.gestureStepPending = true;
                 this.canvas.style.cursor = this.rotateCursorForCorner(rotateHandle.type, frame);
                 return;
             }
@@ -2834,7 +3115,6 @@ export class InputManager {
                 placeholder: 'Type text…',
                 onCommit: (content) => {
                     if (!content.trim()) return; // empty → don't create a node
-                    this.scene.saveMoveHistory();
                     // The paragraph renders with its top at (origin.y - fontSize);
                     // offset the origin so the glyphs land where the box was.
                     const id = this.scene.addText(worldX, worldY + fontSize, content, fontSize);
@@ -3373,7 +3653,7 @@ export class InputManager {
     /** Combine the selection into a non-destructive Boolean Group — the same
      *  thing the Boolean dropdown makes, so the operands stay editable. */
     booleanSelection(op: BoolOp) {
-        const sel = Array.from(this.scene.engine!.get_selection());
+        const sel = this.topmostSelection();
         if (sel.length < 2) return;
         const gid = this.scene.makeBooleanGroup(this.ui.ck, sel, op);
         if (gid < 0) return;
@@ -3665,7 +3945,11 @@ export class InputManager {
                 if (hitInfo.type === 'anchor') {
                     if (isShift) {
                         if (this.selectedPoints.has(pointKey)) {
+                            // Taken out of the selection, so there is nothing
+                            // here to drag.
                             this.selectedPoints.delete(pointKey);
+                            this.ui.contextBar?.refresh();
+                            return;
                         } else {
                             this.selectedPoints.add(pointKey);
                             this.selectedAnchorSubpath = hitInfo.subpathIndex;
@@ -3709,6 +3993,7 @@ export class InputManager {
                 // node-editing directly) or press Esc first. Here we only ever
                 // deselect points and start a point-marquee.
                 this.dragMode = 'marquee'; // Reuse marquee mode, will handle in onMouseMove
+                this.marqueeBasePoints = new Set(this.selectedPoints);
                 this.marqueeRect = { x: pos.x, y: pos.y, w: 0, h: 0 };
                 return;
             }
@@ -3819,13 +4104,80 @@ export class InputManager {
         return this.scene.worldSizeToLocal(id, w, h);
     }
 
+    /** Hold one axis of a resize at a minimum of 1, keeping the edge opposite the
+     *  dragged one where it is: clamping the size alone let the origin run on
+     *  with the pointer, so a handle dragged past the far edge pushed the whole
+     *  shape along. A straight line has no extent to scale on its flat axis.
+     *  Returns the new size and origin shift. */
+    private clampResizeAxis(
+        start: number,
+        size: number,
+        shift: number,
+        fromFarEdge: boolean,
+        centred: boolean,
+    ): [number, number] {
+        if (start <= 1e-6) return [start, 0];
+        if (size >= 1) return [size, shift];
+        return [1, centred ? (start - 1) / 2 : fromFarEdge ? start - 1 : 0];
+    }
+
+    /** True when the node's own axes are not the canvas's (rotated or skewed). */
+    private isTurned(id: number): boolean {
+        const t = this.scene.getTransform(id); // row-major world matrix
+        return Math.abs(t[1]) > 1e-6 || Math.abs(t[3]) > 1e-6;
+    }
+
+    /** Scale one resize target whose world box is `b`, leaving its position to
+     *  the caller. */
+    private resizeTarget(id: number, b: ArrayLike<number>, scaleX: number, scaleY: number) {
+        // Text is auto-width: resize_node is a no-op for it, so scale
+        // the font size (geometric mean of the axes) instead. Read from
+        // the just-restored snapshot state, so it never compounds.
+        const type = this.scene.getNodeType(id);
+        const tg = type === 4 ? this.scene.getNodeGeometry(id)?.Text : null;
+        if (tg) {
+            const newSize = Math.max(
+                1,
+                Math.min(2000, tg.font_size * Math.sqrt(Math.abs(scaleX * scaleY))),
+            );
+            this.scene.engine!.set_text_content(id, tg.content, newSize);
+            return;
+        }
+        const worldW = (b[2] - b[0]) * scaleX;
+        const worldH = (b[3] - b[1]) * scaleY;
+        // Groups are sized in world units, by scaling their transform.
+        if (type === 3) {
+            this.scene.engine!.resize_node(id, worldW, worldH);
+            return;
+        }
+        // A turned shape's box says nothing about its own width and height (at
+        // 90° they swap; at 45° the box is √2 too big), so scale those directly,
+        // each by how far the resize stretches the axis it lies along.
+        const lb = this.isTurned(id) ? this.getNodeLocalBounds(id) : null;
+        if (lb) {
+            const t = this.scene.getTransform(id);
+            const along = (x: number, y: number) =>
+                Math.hypot(x * scaleX, y * scaleY) / (Math.hypot(x, y) || 1);
+            this.scene.engine!.resize_node(id, lb.w * along(t[0], t[3]), lb.h * along(t[1], t[4]));
+            return;
+        }
+        // `resize_node` writes a leaf's LOCAL geometry, while these bounds are
+        // world — the same number only while the node's chain is unscaled. Inside
+        // a group scaled to 200%, or on a shape set to 200% in the panel, the
+        // world size handed over was applied as a local one and the shape jumped
+        // to twice the size of the drag, running away from the pointer that was
+        // sizing it.
+        const size = this.worldSizeToLocal(id, worldW, worldH);
+        this.scene.engine!.resize_node(id, size.w, size.h);
+    }
+
     worldDeltaToLocal(nodeId: number, wdx: number, wdy: number): { dx: number; dy: number } {
         return this.scene.worldDeltaToLocal(nodeId, wdx, wdy);
     }
 
     /** Flip every selected node in place (⇧H / ⇧V and the context bar flip buttons). */
     flipSelection(axis: 'h' | 'v') {
-        const selection = this.scene.engine!.get_selection();
+        const selection = this.topmostSelection();
         if (selection.length === 0) return;
         // One gesture, one undo step. Unwrapped, each flipNode* pushed its own
         // history state, so flipping a large selection could push more states
@@ -3846,6 +4198,8 @@ export class InputManager {
     enterSelectedNode(id: number) {
         const node = this.scene.getNode(id);
         if (!node) return;
+        // Stepping into a locked group is navigation; editing a shape is not.
+        if (node.node_type !== 'Group' && this.scene.isLockedInTree(id)) return;
         switch (node.node_type) {
             case 'Group': {
                 const children = Array.from(this.scene.getNodeChildren(id));
@@ -3880,18 +4234,23 @@ export class InputManager {
             return;
         }
         // Duplicate back-to-front so the copies keep the originals' stacking.
-        const selection = this.scene.sortByPaintOrder(this.scene.engine!.get_selection());
+        const selection = this.scene.sortByPaintOrder(
+            this.scene.dedupSelection(this.scene.getSelection()),
+        );
         if (selection.length === 0) return;
         this.scene.transaction(() => {
             this.scene.engine!.clear_selection();
+            const pairs: [number, number][] = [];
             for (const id of selection) {
                 const newId = this.scene.duplicateNode(id);
+                pairs.push([id, newId]);
                 this.keepCopyBesideOriginal(newId, id);
                 // Duplicated groups start collapsed so a large copy doesn't
                 // flood the Objects panel with expanded descendants.
                 this.ui.collapseSubtreeByDefault(newId);
                 this.scene.selectNode(newId, true);
             }
+            this.scene.relinkCopies(pairs);
         });
         this.ui.updateLayerList();
         this.ui.syncWithSelection();
@@ -3950,7 +4309,8 @@ export class InputManager {
     }
 
     deleteSelection() {
-        const selection = this.scene.engine!.get_selection();
+        // Locked artwork is inert: unlock it to delete it.
+        const selection = this.movableSelection();
         if (selection.length === 0) return;
         // If the deleted node was the editing node, exit edit mode first
         if (this.editingNodeId !== null && selection.includes(this.editingNodeId)) {
@@ -4073,26 +4433,31 @@ export class InputManager {
         // subpaths yet — convert it to a path, then cut its nearest segment.
         const hitId = this.scene.hitTest(pos.x, pos.y);
         if (hitId === undefined) return;
-        if (!this.scene.getNodeGeometry(hitId)?.Path) {
-            this.scene.convertToPath(hitId);
-        }
-        const geo = this.scene.getNodeGeometry(hitId);
-        if (!geo?.Path) return;
-
-        const subpaths = geo.Path.subpaths;
-        const transform = this.scene.getTransform(hitId);
+        const type = this.scene.getNode(hitId)?.node_type;
+        if (type !== 'Rect' && type !== 'Ellipse') return;
+        const pre = this.scene.serializeScene();
+        this.scene.engine!.convert_to_path(hitId);
+        const subpaths = this.scene.getNodeGeometry(hitId)?.Path?.subpaths;
         const threshold = 10 / this.renderer.zoom;
-        const segHit = findNearestSegment(subpaths, transform, pos.x, pos.y, threshold);
-        if (segHit) {
-            this.applyScissorCut({
-                nodeId: hitId,
-                subpaths,
-                segment: segHit,
-                worldX: segHit.worldX,
-                worldY: segHit.worldY,
-                distance: segHit.distance,
-            });
+        const segHit =
+            subpaths &&
+            findNearestSegment(subpaths, this.scene.getTransform(hitId), pos.x, pos.y, threshold);
+        if (!segHit) {
+            // Too far inside to cut: leave the shape the primitive it was.
+            this.scene.engine!.deserialize_scene(pre);
+            this.scene.invalidateCache(false);
+            return;
         }
+        // The conversion belongs to the cut, so both are one undo step.
+        this.scene.pushHistoryState(pre);
+        this.scene.updatePathPointsNoHistory(
+            hitId,
+            JSON.stringify(
+                splitPathAtSegment(subpaths, segHit.subpathIndex, segHit.segmentIndex, segHit.t),
+            ),
+        );
+        this.ui.syncWithSelection();
+        this.ui.updateLayerList();
     }
 
     /** Handle click in path-edit mode when Add Point mode is active. */
@@ -4248,28 +4613,30 @@ export class InputManager {
      * with their anchor so curvature is preserved. One undo step.
      */
     averageSelectedPoints(axis: 'h' | 'v' | 'both') {
-        if (this.editingNodeId === null || !this.editingPoints) return;
+        if (this.editingNodeId === null || !this.editingPoints || !this.editingTransform) return;
         if (this.selectedPoints.size < 2) return;
         const sel = Array.from(this.selectedPoints).map((key) => {
             const [subpathIdx, pointIdx] = key.split(':').map(Number);
             return { subpathIdx, pointIdx };
         });
 
-        let sumX = 0;
-        let sumY = 0;
-        for (const { subpathIdx, pointIdx } of sel) {
-            const p = this.editingPoints[subpathIdx].points[pointIdx];
-            sumX += p.x;
-            sumY += p.y;
-        }
-        const avgX = sumX / sel.length;
-        const avgY = sumY / sel.length;
+        // Horizontal and vertical are the canvas's, not the shape's own axes —
+        // those point elsewhere once it is rotated.
+        const t = this.editingTransform;
+        const world = sel.map(({ subpathIdx, pointIdx }) => {
+            const p = this.editingPoints![subpathIdx].points[pointIdx];
+            return this.penLocalToWorld(t, p.x, p.y);
+        });
+        const avgX = world.reduce((sum, [x]) => sum + x, 0) / sel.length;
+        const avgY = world.reduce((sum, [, y]) => sum + y, 0) / sel.length;
 
         const next: Subpath[] = JSON.parse(JSON.stringify(this.editingPoints));
-        for (const { subpathIdx, pointIdx } of sel) {
+        for (const [i, { subpathIdx, pointIdx }] of sel.entries()) {
             const p = next[subpathIdx].points[pointIdx];
-            const dx = axis !== 'h' ? avgX - p.x : 0;
-            const dy = axis !== 'v' ? avgY - p.y : 0;
+            const [wx, wy] = world[i];
+            const to = this.worldToLocal(axis !== 'h' ? avgX : wx, axis !== 'v' ? avgY : wy);
+            const dx = to.x - p.x;
+            const dy = to.y - p.y;
             p.x += dx;
             p.y += dy;
             p.cp1[0] += dx;
@@ -4377,7 +4744,7 @@ export class InputManager {
     /** Blend the two selected shapes: generate `steps` in-between shapes
      *  (geometry + color) grouped with the originals. */
     blendSelection(steps = this.lastBlendSteps) {
-        const selection = Array.from(this.scene.engine!.get_selection());
+        const selection = this.topmostSelection();
         if (selection.length !== 2) return;
         this.lastBlendSteps = steps;
         const groupId = blendNodes(this.ui.ck, this.scene, selection[0], selection[1], steps);
@@ -4407,7 +4774,7 @@ export class InputManager {
      *  with counters). Non-destructive — the subpaths stay individually editable,
      *  unlike a boolean. Returns to a single path node. One undo step. */
     makeCompoundPath() {
-        const sel = Array.from(this.scene.engine!.get_selection());
+        const sel = this.scene.sortByPaintOrder(this.topmostSelection());
         if (sel.length < 2) return;
         const all: Subpath[] = [];
         for (const id of sel) {
@@ -4442,12 +4809,18 @@ export class InputManager {
         const world = transformSubpaths(subs, this.scene.getTransform(id));
         const style = JSON.stringify({ ...this.scene.getNodeStyle(id), fill_rule: 0 });
         const newIds: number[] = [];
+        // The pieces take the compound's place: same parent, same depth.
+        const parent = this.scene.getNodeParent(id);
+        const siblings = Array.from(
+            parent < 0 ? this.scene.getRootNodes() : this.scene.getNodeChildren(parent),
+        );
         this.scene.transaction(() => {
             for (const sp of world) {
                 const nid = this.scene.engine!.add_path(JSON.stringify([sp]));
                 this.scene.engine!.set_node_style(nid, style);
                 newIds.push(nid);
             }
+            this.scene.reorderNodes(newIds, parent < 0 ? null : parent, siblings.indexOf(id));
             this.scene.engine!.remove_node(id);
         });
         this.scene.invalidateCache();
@@ -4520,14 +4893,8 @@ export class InputManager {
 
         const [idA, idB] = selection;
 
-        // Ensure both are paths
-        for (const id of [idA, idB]) {
-            const geo = this.scene.getNodeGeometry(id);
-            if (!geo?.Path) {
-                this.scene.convertToPath(id);
-            }
-        }
-
+        // Only an open path has ends to join. Anything else — a rect, a group —
+        // is left alone rather than converted on the way to doing nothing.
         const geoA = this.scene.getNodeGeometry(idA);
         const geoB = this.scene.getNodeGeometry(idB);
         if (!geoA?.Path || !geoB?.Path) return;
@@ -4593,7 +4960,28 @@ export class InputManager {
 
         if (combinedOpenA < 0 || combinedOpenB < 0) return;
 
-        const joined = joinSubpaths(combined, combinedOpenA, 'end', combinedOpenB, 'start');
+        // Connect whichever two ends are closest on the canvas.
+        const endOf = (sp: Subpath, end: 'start' | 'end') => {
+            const p = sp.points[end === 'start' ? 0 : sp.points.length - 1];
+            return this.penLocalToWorld(tA, p.x, p.y);
+        };
+        let ends: ['start' | 'end', 'start' | 'end'] = ['end', 'start'];
+        let nearest = Infinity;
+        for (const pair of [
+            ['end', 'start'],
+            ['end', 'end'],
+            ['start', 'start'],
+            ['start', 'end'],
+        ] as const) {
+            const [ax, ay] = endOf(combined[combinedOpenA], pair[0]);
+            const [bx, by] = endOf(combined[combinedOpenB], pair[1]);
+            const dist = Math.hypot(ax - bx, ay - by);
+            if (dist < nearest) {
+                nearest = dist;
+                ends = [pair[0], pair[1]];
+            }
+        }
+        const joined = joinSubpaths(combined, combinedOpenA, ends[0], combinedOpenB, ends[1]);
 
         // Replace: update A's geometry, remove B
         this.scene.saveMoveHistory();
@@ -4610,7 +4998,7 @@ export class InputManager {
     groupSelection() {
         const selection = this.scene.engine!.get_selection();
         if (selection.length < 1) return;
-        const groupId = this.scene.groupNodes(selection);
+        const groupId = this.scene.groupSelected(selection);
         this.scene.engine!.clear_selection();
         this.scene.selectNode(groupId, false);
         this.ui.updateLayerList();
@@ -4621,7 +5009,7 @@ export class InputManager {
      *  selected, turn them into a Live Paint group (or enter an existing one) so
      *  the user can paint immediately — clicking the tool IS "Make Live Paint". */
     enterPaintBucketMode() {
-        const sel = Array.from(this.scene.engine!.get_selection());
+        const sel = this.topmostSelection();
         if (sel.length === 0) return; // no selection → paint any region freely
         // A single existing Live Paint group → just enter it.
         if (sel.length === 1 && this.scene.getNodeLivePaint(sel[0])) {
@@ -4653,7 +5041,7 @@ export class InputManager {
      *  (`live_paint_group_of` stops at the nearest one), so the shape formed its
      *  own one-member network and stopped dividing regions with its neighbours. */
     makeLivePaintGroup() {
-        const selection = Array.from(this.scene.engine!.get_selection());
+        const selection = this.topmostSelection();
         if (selection.length === 0) return;
         const target = this.livePaintMergeTarget(selection);
         if (target !== null) {
@@ -4665,7 +5053,7 @@ export class InputManager {
             if (selection.length === 1 && this.scene.getNode(selection[0])?.node_type === 'Group') {
                 groupId = selection[0];
             } else {
-                groupId = this.scene.groupNodes(selection);
+                groupId = this.scene.groupSelected(selection);
             }
             this.scene.setNodeLivePaint(groupId, true);
             this.scene.setNodeName(groupId, 'Live Paint');
@@ -5036,7 +5424,10 @@ export class InputManager {
         });
         const engine = this.scene.engine!;
         engine.clear_selection();
-        for (const id of released) engine.select_node(id, true);
+        // A group released by its own group and then dissolved itself is gone.
+        for (const id of new Set(released)) {
+            if (this.scene.getNodeType(id) !== undefined) engine.select_node(id, true);
+        }
         this.ui.updateLayerList();
         this.ui.syncWithSelection();
     }
@@ -5055,15 +5446,16 @@ export class InputManager {
     toggleMaskSelection() {
         const selection = Array.from(this.scene.engine!.get_selection());
         if (selection.length === 0) return;
+        const whole = this.topmostSelection();
         const anyMask = selection.some((id) => this.scene.getNodeIsMask(id));
 
         if (anyMask) {
             this.scene.transaction(() => {
                 for (const id of selection) this.scene.setNodeIsMask(id, false);
             });
-        } else if (selection.length > 1) {
+        } else if (whole.length > 1) {
             this.scene.transaction(() => {
-                const groupId = this.scene.groupNodes(selection);
+                const groupId = this.scene.groupSelected(whole);
                 try {
                     this.scene.engine!.set_node_name(groupId, 'Mask group');
                 } catch {
@@ -5075,7 +5467,7 @@ export class InputManager {
                 this.scene.selectNode(groupId, false);
             });
         } else {
-            const id = selection[0];
+            const id = whole[0];
             const parent = this.scene.getNodeParent(id);
             if (parent !== -1) {
                 // Already bounded by a group — just flag it.
@@ -5130,12 +5522,12 @@ export class InputManager {
 
         // Outlining text needs an async font parse (opentype.js). The transaction
         // below is synchronous, so pre-compute outlines for every text node first.
-        const textOutlines = new Map<number, Subpath[] | null>();
-        for (const id of selection) {
-            if (this.scene.getNode(id)?.node_type !== 'Text') continue;
-            const geo = this.scene.getNodeGeometry(id)?.Text;
-            textOutlines.set(id, geo ? await textNodeToSubpaths(geo, this.renderer.ck) : null);
-        }
+        const texts = selection.filter((id) => this.scene.getNode(id)?.node_type === 'Text');
+        const textOutlines = await this.outlineTexts(texts);
+        if (!textOutlines) return;
+        // A text with no outline (no font, or it changed meanwhile) is left as is.
+        const skipped = new Set(texts.filter((id) => !textOutlines.has(id)));
+        if (selection.every((id) => skipped.has(id) || !this.scene.getNode(id))) return;
 
         this.scene.transaction(() => {
             // Track which nodes end up selected after flatten
@@ -5143,22 +5535,15 @@ export class InputManager {
 
             for (const id of selection) {
                 const node = this.scene.getNode(id);
-                if (!node) {
+                if (!node) continue; // deleted while the fonts were loading
+                if (skipped.has(id)) {
                     newSelection.push(id);
                     continue;
                 }
 
                 // ── Step 1: Text → Path (create outlines) ──────────────
-                if (node.node_type === 'Text') {
-                    const subpaths = textOutlines.get(id) ?? null;
-                    if (subpaths && subpaths.length > 0) {
-                        this.scene.replaceGeometryWithPath(id, subpaths);
-                    } else {
-                        // Can't outline this text — skip
-                        newSelection.push(id);
-                        continue;
-                    }
-                }
+                const outline = textOutlines.get(id);
+                if (outline) this.scene.replaceGeometryWithPath(id, outline);
 
                 // ── Step 2: Rect / Ellipse → Path ──────────────────────
                 if (node.node_type === 'Rect' || node.node_type === 'Ellipse') {
@@ -5183,28 +5568,22 @@ export class InputManager {
                 if (hasStroke && hasFill) {
                     // Fill + Stroke → split into two paths in a group
                     // 1. Duplicate the node for the stroke outline
-                    const strokeNodeId = this.scene.duplicateNode(id);
-                    // duplicate_node offsets +20,+20 — undo it so the outline sits exactly on top
-                    this.scene.moveNode(strokeNodeId, -20, -20);
-                    // ...and it leaves the clone at the root, where the local
-                    // transform it kept means something else entirely if the
-                    // original sits in a group that has been scaled or turned.
-                    this.scene.fileCopyBesideOriginal(strokeNodeId, id);
+                    const strokeNodeId = duplicateInPlace(this.scene, id);
 
                     // 2. Original keeps fill, loses stroke
                     const fillStyle = { ...style, strokes: [] };
                     this.scene.setNodeStyleNoHistory(id, JSON.stringify(fillStyle));
 
                     // 3. Duplicate becomes the stroke outline (fill = stroke color, stroke = none)
-                    outlineStroke(this.ui.ck, this.scene, strokeNodeId);
+                    const outlines = outlineStroke(this.ui.ck, this.scene, strokeNodeId);
 
-                    // 4. Group them (fill behind, stroke outline on top)
-                    const groupId = this.scene.groupNodes([id, strokeNodeId]);
+                    // 4. Group them (fill behind, stroke outlines on top)
+                    const groupId = this.scene.groupNodes([id, ...outlines]);
                     newSelection.push(groupId);
                 } else if (hasStroke && !hasFill) {
                     // Stroke only → outline in place
-                    outlineStroke(this.ui.ck, this.scene, id);
-                    newSelection.push(id);
+                    const outlines = outlineStroke(this.ui.ck, this.scene, id);
+                    newSelection.push(outlines.length > 1 ? this.scene.groupNodes(outlines) : id);
                 } else {
                     // Fill only or no paint → nothing more to do
                     newSelection.push(id);
@@ -5433,12 +5812,38 @@ export class InputManager {
         const out: Subpath[] = JSON.parse(JSON.stringify(subs));
         out[this.penSourceSubpathIndex] = { points: localPoints, closed: this.penPathClosed };
 
-        this.scene.updatePathPoints(this.penSourceNodeId!, JSON.stringify(out));
+        if (this.penChangedAdopted(localPoints)) {
+            this.scene.updatePathPoints(this.penSourceNodeId!, JSON.stringify(out));
+        }
         this.scene.engine!.clear_selection();
         this.scene.selectNode(this.penSourceNodeId!, false);
         this.ui.syncWithSelection();
         this.ui.updateLayerList();
         this.maybeRevertTool();
+    }
+
+    /** Whether the pen did anything to the path it picked up. Picking one up by
+     *  its first point reverses it into the buffer, so finishing straight away
+     *  would write the same shape back with its direction flipped. */
+    private penChangedAdopted(points: PathPoint[]): boolean {
+        const was = this.penSourceSubpaths![this.penSourceSubpathIndex].points;
+        if (this.penPathClosed || points.length !== was.length) return true;
+        const near = (a: number, b: number) =>
+            Math.abs(a - b) <= 1e-3 * Math.max(1, Math.abs(a), Math.abs(b));
+        const same = (reversed: boolean) =>
+            points.every((p, i) => {
+                const q = was[reversed ? was.length - 1 - i : i];
+                const [q1, q2] = reversed ? [q.cp2, q.cp1] : [q.cp1, q.cp2];
+                return (
+                    near(p.x, q.x) &&
+                    near(p.y, q.y) &&
+                    near(p.cp1[0], q1[0]) &&
+                    near(p.cp1[1], q1[1]) &&
+                    near(p.cp2[0], q2[0]) &&
+                    near(p.cp2[1], q2[1])
+                );
+            });
+        return !same(false) && !same(true);
     }
 
     /** Convert a world-space pen point to a PathPoint. When t/det are given, map
@@ -5675,6 +6080,7 @@ export class InputManager {
         // Ruler-guide drag in progress: track the cursor on the guide's axis.
         if (this.draggingGuide && this.isMouseDown) {
             this.didMove = true;
+            this.openGestureStep();
             const { axis, index } = this.draggingGuide;
             let pos = axis === 'x' ? this.currentPos.x : this.currentPos.y;
             if (this.guides?.gridSnap && this.guides.gridSize > 0) {
@@ -5872,6 +6278,7 @@ export class InputManager {
         }
 
         if (this.ui.activeTool === 'selection') {
+            this.openGestureStep();
             // Corner radius drag
             if (this.cornerRadiusDragging) {
                 const { nodeId, startRadius, startPos } = this.cornerRadiusDragging;
@@ -5997,7 +6404,7 @@ export class InputManager {
                 }
 
                 // Shift: maintain aspect ratio (corners only, like legacy)
-                if (e.shiftKey && t.length === 2) {
+                if (e.shiftKey && t.length === 2 && F0.w > 1e-6 && F0.h > 1e-6) {
                     const aspect = F0.w / F0.h;
                     if (Math.abs(fdx) / F0.w > Math.abs(fdy) / F0.h) {
                         newH = newW / aspect;
@@ -6018,8 +6425,8 @@ export class InputManager {
                     moveY = -deltaH;
                 }
 
-                newW = Math.max(newW, 1);
-                newH = Math.max(newH, 1);
+                [newW, moveX] = this.clampResizeAxis(F0.w, newW, moveX, t.includes('w'), e.altKey);
+                [newH, moveY] = this.clampResizeAxis(F0.h, newH, moveY, t.includes('n'), e.altKey);
 
                 this.liveFrame = {
                     w: newW,
@@ -6038,8 +6445,8 @@ export class InputManager {
                 } else {
                     this.scene.engine!.deserialize_scene(this.resizeSnapshot);
                 }
-                const kx = newW / F0.w,
-                    ky = newH / F0.h;
+                const kx = F0.w > 1e-6 ? newW / F0.w : 1,
+                    ky = F0.h > 1e-6 ? newH / F0.h : 1;
                 const lb = this.resizeLocalBounds;
                 if (nodeType === 3) {
                     // Group: scale the local transform about the local-bounds
@@ -6126,8 +6533,9 @@ export class InputManager {
                     moveY = rdy;
                 }
 
-                // Shift: maintain aspect ratio
-                if (e.shiftKey) {
+                // Shift: maintain aspect ratio (a straight line has none)
+                const hasArea = bounds.w > 1e-6 && bounds.h > 1e-6;
+                if (e.shiftKey && hasArea) {
                     const aspect = bounds.w / bounds.h;
                     const isCorner = this.resizeHandleType.length === 2;
                     if (isCorner) {
@@ -6158,7 +6566,7 @@ export class InputManager {
                 // to snap) and bypassed with Cmd/Ctrl (Figma/Illustrator-style
                 // temporary disable).
                 this.activeSnapGuides = [];
-                const aspectLocked = e.shiftKey && this.resizeHandleType.length === 2;
+                const aspectLocked = e.shiftKey && hasArea && this.resizeHandleType.length === 2;
                 if (!e.altKey && !e.metaKey && !e.ctrlKey) {
                     const threshold = 8 / this.renderer.zoom;
                     if (aspectLocked) {
@@ -6229,8 +6637,10 @@ export class InputManager {
                     }
                 }
 
-                newW = Math.max(newW, 1);
-                newH = Math.max(newH, 1);
+                const west = this.resizeHandleType.includes('w');
+                const north = this.resizeHandleType.includes('n');
+                [newW, moveX] = this.clampResizeAxis(bounds.w, newW, moveX, west, e.altKey);
+                [newH, moveY] = this.clampResizeAxis(bounds.h, newH, moveY, north, e.altKey);
 
                 // Update live bounds for the renderer to show smooth handles
                 this.liveResizeBounds = {
@@ -6253,53 +6663,37 @@ export class InputManager {
                 } else {
                     this.scene.engine!.deserialize_scene(this.resizeSnapshot);
                 }
-                const scaleX = newW / Math.max(bounds.w, 1e-6);
-                const scaleY = newH / Math.max(bounds.h, 1e-6);
+                const scaleX = bounds.w > 1e-6 ? newW / bounds.w : 1;
+                const scaleY = bounds.h > 1e-6 ? newH / bounds.h : 1;
                 const live = this.liveResizeBounds;
 
-                for (const id of this.resizeTargetIds) {
+                // Two passes. Measuring a node between edits would re-measure every
+                // group above it each time, so all the resizes run as one batch
+                // and the corrective moves as another.
+                const targets = this.resizeTargetIds.map((id) => {
                     const b = this.scene.getNodeBounds(id);
-                    const targetX = live.x + (b[0] - bounds.x) * scaleX;
-                    const targetY = live.y + (b[1] - bounds.y) * scaleY;
-                    // Text is auto-width: resize_node is a no-op for it, so scale
-                    // the font size (geometric mean of the axes) instead. Read from
-                    // the just-restored snapshot state, so it never compounds.
-                    const tg =
-                        this.scene.getNodeType(id) === 4
-                            ? this.scene.getNodeGeometry(id)?.Text
-                            : null;
-                    if (tg) {
-                        const newSize = Math.max(
-                            1,
-                            Math.min(2000, tg.font_size * Math.sqrt(Math.abs(scaleX * scaleY))),
-                        );
-                        this.scene.engine!.set_text_content(id, tg.content, newSize);
-                    } else {
-                        // `resize_node` writes a leaf's LOCAL geometry, while
-                        // these bounds are world — the same number only while
-                        // the node's chain is unscaled. Inside a group scaled to
-                        // 200%, or on a shape set to 200% in the panel, the
-                        // world size handed over was applied as a local one and
-                        // the shape jumped to twice the size of the drag,
-                        // running away from the pointer that was sizing it.
-                        // (Groups are the exception: `resize_node` sizes those
-                        // in world units, by scaling their transform.)
-                        const worldW = (b[2] - b[0]) * scaleX;
-                        const worldH = (b[3] - b[1]) * scaleY;
-                        const size =
-                            this.scene.getNodeType(id) === 3
-                                ? { w: worldW, h: worldH }
-                                : this.worldSizeToLocal(id, worldW, worldH);
-                        this.scene.engine!.resize_node(id, size.w, size.h);
-                    }
+                    return {
+                        id,
+                        // A turned shape lands by its centre: its box does not
+                        // scale the way the shape does.
+                        at: this.isTurned(id) ? 0.5 : 0,
+                        b,
+                    };
+                });
+                this.scene.batchTransforms(() => {
+                    for (const { id, b } of targets) this.resizeTarget(id, b, scaleX, scaleY);
+                });
+                const moves: { id: number; dx: number; dy: number }[] = [];
+                for (const { id, at, b } of targets) {
                     const nb = this.scene.getNodeBounds(id);
-                    const dx = targetX - nb[0];
-                    const dy = targetY - nb[1];
+                    const on = (lo: number, hi: number) => lo + (hi - lo) * at;
+                    const dx = live.x + (on(b[0], b[2]) - bounds.x) * scaleX - on(nb[0], nb[2]);
+                    const dy = live.y + (on(b[1], b[3]) - bounds.y) * scaleY - on(nb[1], nb[3]);
                     if (Math.abs(dx) > 0.01 || Math.abs(dy) > 0.01) {
-                        const local = this.worldDeltaToLocal(id, dx, dy);
-                        this.scene.engine!.move_node(id, local.dx, local.dy);
+                        moves.push({ id, ...this.worldDeltaToLocal(id, dx, dy) });
                     }
                 }
+                if (moves.length > 0) this.scene.engine!.move_nodes(JSON.stringify(moves));
 
                 // Resizing a group only scales its transform (transform-only),
                 // so cached group sprites survive and follow the scale delta.
@@ -6334,12 +6728,11 @@ export class InputManager {
                 this.didMove = true;
                 // Snapshot the pre-drag scene (same approach as resize).
                 // We restore this every frame so modifier changes (Alt, Shift) apply cleanly.
-                this.moveSnapshot = this.scene.engine!.serialize_scene();
+                this.moveSnapshot = this.scene.serializeScene();
                 // Same rule as the arrow keys: a locked node in the selection
                 // (only the panel can put one there) comes along for no drag.
-                this.moveOriginalIds = [...this.scene.engine!.get_selection()].filter(
-                    (id) => !this.scene.isLockedInTree(id),
-                );
+                this.moveOriginalIds = this.movableSelection();
+                this.moveSelection = Array.from(this.scene.getSelection());
                 this.moveStartBounds = this.getSelectionBounds();
                 // Pristine transforms for the fast per-frame reset (non-Alt moves).
                 this.captureGesturePristine(this.moveOriginalIds);
@@ -6463,11 +6856,14 @@ export class InputManager {
                         this.scene.engine!.select_node(newId, true);
                         moveTargets.push(newId);
                     }
+                    this.scene.relinkCopies(
+                        this.moveOriginalIds.map((id, i) => [id, moveTargets[i]]),
+                    );
                     this.canvas.style.cursor = 'copy';
                 } else {
                     // Normal move — shift the originals
                     this.scene.engine!.clear_selection();
-                    for (const id of this.moveOriginalIds) {
+                    for (const id of this.moveSelection) {
                         this.scene.engine!.select_node(id, true);
                     }
                     moveTargets = this.moveOriginalIds;
@@ -6522,7 +6918,9 @@ export class InputManager {
                 const t = this.editingTransform;
                 const rect = this.marqueeRect;
 
-                if (!e.shiftKey) this.selectedPoints.clear();
+                // Rebuilt from where the press began, so a marquee drawn too wide
+                // lets go again as it shrinks.
+                this.selectedPoints = new Set(e.shiftKey ? this.marqueeBasePoints : []);
 
                 for (let si = 0; si < this.editingPoints.length; si++) {
                     const sp = this.editingPoints[si];
@@ -6689,8 +7087,21 @@ export class InputManager {
             const p = sp.points[this.draggingPointIndex];
             if (!p) return;
 
+            // Same threshold as moving a shape: picking a point with a slightly
+            // unsteady hand must not shift it.
+            if (!this.pointDragLive) {
+                const travel = Math.hypot(
+                    this.currentPos.x - this.startPos.x,
+                    this.currentPos.y - this.startPos.y,
+                );
+                if (travel * this.renderer.zoom <= DRAG_START_THRESHOLD_PX) return;
+                this.pointDragLive = true;
+            }
+
             // Compute world-space drag position
-            let worldPos = this.currentPos;
+            const grab = this.pointDragGrab;
+            const from = { x: this.startPos.x + grab.x, y: this.startPos.y + grab.y };
+            let worldPos = { x: this.currentPos.x + grab.x, y: this.currentPos.y + grab.y };
             this.activeSnapGuides = [];
 
             if (this.draggingHandleType === 'anchor') {
@@ -6703,7 +7114,7 @@ export class InputManager {
 
                 // Axis constraint (Shift)
                 if (e.shiftKey) {
-                    worldPos = this.constrainToAxis(this.startPos, worldPos);
+                    worldPos = this.constrainToAxis(from, worldPos);
                 }
             }
 
@@ -6786,6 +7197,7 @@ export class InputManager {
             }
         }
         this.isMouseDown = false;
+        this.gestureStepPending = false;
         this.dragMode = 'none';
         this.isDraggingHandle = false;
         this.penHandleDragging = false;
@@ -6802,7 +7214,7 @@ export class InputManager {
             if (this.guides?.isOverRuler(e.clientX, e.clientY)) {
                 this.scene.removeGuide(axis, index);
             } else {
-                this.scene.autosave?.trigger();
+                this.scene.commitGuides();
             }
             this.canvas.style.cursor = 'default';
             this.renderer.requestRender();
@@ -6953,7 +7365,7 @@ export class InputManager {
             // Alt-click on an anchor without dragging collapses its handles,
             // converting a smooth point back to a corner. (A real drag already
             // pulled symmetric handles out via convertingAnchor.)
-            if (this.convertingAnchor && dist <= 3) {
+            if (this.convertingAnchor && !this.pointDragLive) {
                 const sp = this.editingPoints[this.draggingSubpathIndex];
                 const p = sp?.points[this.draggingPointIndex];
                 const collapsed =
@@ -6973,8 +7385,10 @@ export class InputManager {
             this.convertingAnchor = false;
         }
 
-        // Commit marquee selection
-        if (this.marqueeRect && screenDist > DRAG_START_THRESHOLD_PX) {
+        // Commit marquee selection. In node editing the marquee was picking points,
+        // and the shape being edited stays the selection.
+        const pickedPoints = this.ui.activeTool === 'direct' && this.editingNodeId !== null;
+        if (this.marqueeRect && !pickedPoints && screenDist > DRAG_START_THRESHOLD_PX) {
             const { x, y, w, h } = this.marqueeRect;
             const nodesInRect = this.scene.getVisibleNodes(x, y, x + w, y + h);
             const isShift = e.shiftKey;
@@ -7040,7 +7454,9 @@ export class InputManager {
         }
 
         // Commit shape creation (use previewRect which already has Shift/Alt constraints applied)
-        if (this.previewRect && (this.previewRect.w > 5 || this.previewRect.h > 5)) {
+        // — once it is big enough ON SCREEN to have been meant.
+        const minSize = 5 / this.renderer.zoom;
+        if (this.previewRect && (this.previewRect.w > minSize || this.previewRect.h > minSize)) {
             const { x, y, w, h, tool } = this.previewRect;
 
             if (tool === 'artboard') {
@@ -7099,7 +7515,7 @@ export class InputManager {
         this.previewLine = null;
         if (!L) return;
         // Ignore degenerate clicks that never became a drag.
-        if (Math.hypot(L.x2 - L.x1, L.y2 - L.y1) < 2) return;
+        if (Math.hypot(L.x2 - L.x1, L.y2 - L.y1) * this.renderer.zoom < 2) return;
         const mk = (x: number, y: number) => ({ x, y, cp1: [x, y], cp2: [x, y] });
         const subpaths = [{ points: [mk(L.x1, L.y1), mk(L.x2, L.y2)], closed: false }];
         this.commitDrawnPath(JSON.stringify(subpaths));
@@ -7170,10 +7586,13 @@ export class InputManager {
     /** Reset the captured gesture targets to their pristine local transforms.
      *  Cheap stand-in for deserialize_scene when only these nodes moved. */
     private resetGesturePristine() {
-        if (!this.gesturePristine) return;
-        for (const [id, t] of this.gesturePristine) {
-            this.scene.engine!.set_node_transform_matrix(id, JSON.stringify(t));
-        }
+        const pristine = this.gesturePristine;
+        if (!pristine) return;
+        this.scene.batchTransforms(() => {
+            for (const [id, t] of pristine) {
+                this.scene.engine!.set_node_transform_matrix(id, JSON.stringify(t));
+            }
+        });
     }
 
     /**
@@ -7254,10 +7673,50 @@ export class InputManager {
                 best = { type: h.type };
             }
         }
-        return best;
+        return best && !this.selectionHasLocked() ? best : null;
+    }
+
+    /** Locked artwork can be selected from the Objects panel, but its handles
+     *  are as inert as the rest of it. */
+    private selectionHasLocked(): boolean {
+        return this.scene.getSelection().some((id) => this.scene.isLockedInTree(id));
     }
 
     // ─── Selection frame (oriented bounding box) ────────────────────────
+
+    /** The last group frame measured. Finding one walks every descendant, and
+     *  the frame is asked for on each mouse move over the canvas. */
+    private groupFrameCache: {
+        key: string;
+        engine: WasmScene['engine'];
+        bounds: { x: number; y: number; w: number; h: number } | null;
+    } | null = null;
+
+    /** `getNodeLocalBounds` for the selected node, remembered for a group until
+     *  the document changes. The transform and box are in the key as well
+     *  because a gesture writes those straight to the engine. */
+    private selectedLocalBounds(id: number): { x: number; y: number; w: number; h: number } | null {
+        const type = this.scene.getNodeType(id);
+        if (type === 0 && this.renderer.getPathLocalBounds) {
+            // The renderer keeps these until the path is edited.
+            const b = this.renderer.getPathLocalBounds(id);
+            return { x: b.minX, y: b.minY, w: b.maxX - b.minX, h: b.maxY - b.minY };
+        }
+        if (type !== 3) return this.getNodeLocalBounds(id);
+        const key = [
+            id,
+            this.scene.changeCounter,
+            ...this.scene.getTransform(id),
+            ...this.scene.getNodeBounds(id),
+        ].join();
+        const cached = this.groupFrameCache;
+        if (cached?.key === key && cached.engine === this.scene.engine) {
+            return cached.bounds;
+        }
+        const bounds = this.getNodeLocalBounds(id);
+        this.groupFrameCache = { key, engine: this.scene.engine, bounds };
+        return bounds;
+    }
 
     /** Map a frame-space point to world space. */
     private framePoint(F: SelectionFrame, fx: number, fy: number): { x: number; y: number } {
@@ -7290,7 +7749,7 @@ export class InputManager {
         const selection = this.scene.engine!.get_selection();
         if (selection.length === 1) {
             const id = selection[0];
-            const lb = this.getNodeLocalBounds(id);
+            const lb = this.selectedLocalBounds(id);
             if (lb && lb.w > 1e-6 && lb.h > 1e-6) {
                 const t = this.scene.getTransform(id); // row-major world [a,b,tx, c,d,ty, …]
                 const W: Mat = { a: t[0], b: t[3], c: t[1], d: t[4], e: t[2], f: t[5] };
@@ -7522,7 +7981,7 @@ export class InputManager {
                 best = { type };
             }
         }
-        return best;
+        return best && !this.selectionHasLocked() ? best : null;
     }
 
     /**
@@ -7552,6 +8011,8 @@ export class InputManager {
             f: py - px * sin - py * cos,
         };
 
+        // Worked out first and written together, so a group is re-measured once.
+        const turned: [number, number[]][] = [];
         for (const id of this.rotateTargetIds) {
             const parentId = this.scene.engine!.get_node_parent(id);
             let PW: Mat = { a: 1, b: 0, c: 0, d: 1, e: 0, f: 0 };
@@ -7566,8 +8027,13 @@ export class InputManager {
 
             const Lp = this.matMul(this.matInv(PW), this.matMul(R, this.matMul(PW, L0)));
             const col = [Lp.a, Lp.b, 0, Lp.c, Lp.d, 0, Lp.e, Lp.f, 1];
-            this.scene.engine!.set_node_transform_matrix(id, JSON.stringify(col));
+            turned.push([id, col]);
         }
+        this.scene.batchTransforms(() => {
+            for (const [id, col] of turned) {
+                this.scene.engine!.set_node_transform_matrix(id, JSON.stringify(col));
+            }
+        });
 
         // Rotation is transform-only for every node type (local geometry is
         // untouched; the new matrix is applied at draw time), so renderer
@@ -7715,7 +8181,9 @@ export class InputManager {
 
         const handles = cornerRadiusHandles(rect.width, rect.height, radius, this.renderer.zoom);
         if (!handles) return null;
-        return grabsCornerHandle(handles, lx, ly) ? { nodeId: id } : null;
+        return grabsCornerHandle(handles, lx, ly) && !this.selectionHasLocked()
+            ? { nodeId: id }
+            : null;
     }
 
     /**
@@ -7785,17 +8253,40 @@ export class InputManager {
         return this.scene.getNode(parent)?.node_type === 'Group' ? parent : null;
     }
 
-    /** Convert a text node to a path node (destructive). Parses the font with
-     *  opentype.js off the cached TTF, so it's async (font may need fetching). */
-    async createOutlines(id: number) {
-        const geo = this.scene.getNodeGeometry(id)?.Text;
-        if (!geo) return;
-        const subpaths = await textNodeToSubpaths(geo, this.renderer.ck);
-        if (subpaths && subpaths.length > 0) {
-            this.scene.replaceGeometryWithPath(id, subpaths);
-            this.ui.syncWithSelection();
-            this.ui.updateLayerList();
-            this.renderer.requestRender();
+    /** The outlines of these text nodes, in local space. Fetching a font takes
+     *  time, so what comes back is only what still holds: null when the document
+     *  is no longer the open one (ids start over in each), and no entry for a
+     *  text deleted, converted or edited meanwhile. */
+    private async outlineTexts(ids: number[]): Promise<Map<number, Subpath[]> | null> {
+        const engine = this.scene.engine;
+        const read = (id: number) => this.scene.getNodeGeometry(id)?.Text;
+        const pending: { id: number; was: string; subpaths: Subpath[] }[] = [];
+        for (const id of ids) {
+            const geo = read(id);
+            if (!geo) continue;
+            const was = JSON.stringify(geo);
+            const subpaths = await textNodeToSubpaths(geo, this.renderer.ck);
+            if (this.scene.engine !== engine || this.disposal.signal.aborted) return null;
+            if (subpaths && subpaths.length > 0) pending.push({ id, was, subpaths });
         }
+        return new Map(
+            pending
+                .filter(({ id, was }) => JSON.stringify(read(id)) === was)
+                .map(({ id, subpaths }) => [id, subpaths]),
+        );
+    }
+
+    /** Convert text nodes to path nodes (destructive), as one undo step. Parses
+     *  the font with opentype.js off the cached TTF, so it's async (font may need
+     *  fetching) — every outline is ready before the document is touched. */
+    async createOutlines(...ids: number[]) {
+        const outlines = await this.outlineTexts(ids);
+        if (!outlines || outlines.size === 0) return;
+        this.scene.transaction(() => {
+            for (const [id, subpaths] of outlines) this.scene.replaceGeometryWithPath(id, subpaths);
+        });
+        this.ui.syncWithSelection();
+        this.ui.updateLayerList();
+        this.renderer.requestRender();
     }
 }

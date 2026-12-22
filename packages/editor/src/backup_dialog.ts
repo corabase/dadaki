@@ -21,7 +21,11 @@ export class BackupDialog {
     private overlay: HTMLElement;
     private listEl!: HTMLElement;
 
-    constructor(private cb: BackupDialogCallbacks) {
+    /** `signal` aborts when the editor is destroyed. */
+    constructor(
+        private cb: BackupDialogCallbacks,
+        signal: AbortSignal,
+    ) {
         this.overlay = document.createElement('div');
         this.overlay.className = 'modal-overlay';
         this.overlay.style.display = 'none';
@@ -31,9 +35,14 @@ export class BackupDialog {
         this.overlay.addEventListener('click', (e) => {
             if (e.target === this.overlay) this.close();
         });
-        document.addEventListener('keydown', (e) => {
-            if (e.key === 'Escape' && this.overlay.style.display !== 'none') this.close();
-        });
+        document.addEventListener(
+            'keydown',
+            (e) => {
+                if (e.key === 'Escape' && this.overlay.style.display !== 'none') this.close();
+            },
+            { signal },
+        );
+        signal.addEventListener('abort', () => this.overlay.remove());
     }
 
     private build(): void {

@@ -374,9 +374,19 @@ function connectLocal(
             if (why === 'rejected') {
                 clearBridgeCredentials();
                 console.warn(
-                    '[dadaki] agent bridge rejected this tab — token invalid, or another editor ' +
-                        'is already attached. Stored credentials cleared; re-open with the URL ' +
-                        'the server printed to attach again.',
+                    '[dadaki] agent bridge rejected this tab — the token is no longer valid. ' +
+                        'Stored credentials cleared; re-open with the URL the server printed ' +
+                        'to attach again.',
+                );
+                return;
+            }
+            // The token is fine, another editor just has the server. Taking turns
+            // reconnecting would have the two fight over it, so stop — but keep
+            // the credentials, which a reload needs once the other one is gone.
+            if (why === 'occupied') {
+                console.warn(
+                    '[dadaki] another editor is already attached to the agent bridge. ' +
+                        'Close it and reload this tab to attach here.',
                 );
                 return;
             }
@@ -384,7 +394,8 @@ function connectLocal(
             retry = Math.min(retry * 2, maxRetryMs);
         };
 
-        ws.onclose = (e) => closed(e.code === 4401 || e.code === 4409 ? 'rejected' : 'closed');
+        ws.onclose = (e) =>
+            closed(e.code === 4401 ? 'rejected' : e.code === 4409 ? 'occupied' : 'closed');
         ws.onerror = () => {
             // onclose always follows, which is where reconnect is handled.
         };
@@ -477,6 +488,9 @@ function connectRelay(
                     call?: { id: string; method: string; args: unknown[] };
                     agentPresent?: boolean;
                 };
+                // Disconnected while the poll was held open: the answer belongs
+                // to a session the user has ended.
+                if (stopped) return;
                 settle(true);
                 retry = 500;
 

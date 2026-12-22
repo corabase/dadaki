@@ -39,6 +39,14 @@ export class Engine {
      * Add a text node.
      */
     add_text(x: number, y: number, content: string, font_size: number): number;
+    /**
+     * Start a run of per-node edits whose groups are measured once, at the
+     * matching `end_batch`, instead of after every edit. Each edit re-unions
+     * all of its groups' descendants, so a gesture over N members of one group
+     * cost N × O(N): 460ms a frame at a thousand. Until the batch ends a
+     * group's own bounds are stale; everything else is current. Nests.
+     */
+    begin_batch(): void;
     bring_forward(id: number): void;
     bring_to_front(id: number): void;
     /**
@@ -164,6 +172,7 @@ export class Engine {
      * CSS weight of embedded face `index` (400 regular, 700 bold).
      */
     embedded_font_weight(index: number): number;
+    end_batch(): void;
     /**
      * World-space AABB of one face's outline as `[minX, minY, maxX, maxY]`,
      * or an empty vec if the id is unknown.
@@ -364,10 +373,25 @@ export class Engine {
      */
     get_node_visible(id: number): boolean;
     /**
+     * World box `[minX, minY, maxX, maxY]` a node paints in; for a group, all
+     * of its visible descendants together. Never too small, sometimes a little
+     * too big (text is estimated) — for culling and for sizing a buffer, not
+     * for layout.
+     */
+    get_paint_bounds(id: number): Float32Array;
+    /**
      * All painted logical edges as JSON for rendering. Carries the exact-bézier
      * `outline` (anchor + handles) and the flattened `polyline` (fallback).
      */
     get_painted_edges(): string;
+    /**
+     * `get_visible_nodes` for drawing: the nodes whose PAINT can reach the
+     * rect, not just their geometry. A marquee wants the first, a canvas the
+     * second — culled by geometry, a thick stroke or a soft shadow vanished as
+     * soon as the outline itself left the view, and at every seam of a tiled
+     * export.
+     */
+    get_painted_nodes(min_x: number, min_y: number, max_x: number, max_y: number): Uint32Array;
     get_render_buffer(): number;
     get_render_buffer_size(): number;
     /**
@@ -487,6 +511,12 @@ export class Engine {
      */
     prune_unused_fonts(): number;
     /**
+     * Drop images nothing in the document shows any more, so a saved file does
+     * not keep every picture that was ever placed in it. Undo can still bring
+     * one back: the bytes move to the session's archive.
+     */
+    prune_unused_images(): number;
+    /**
      * Nearest paintable edge to a point (world units), or -1.
      */
     query_edge_at(x: number, y: number, tolerance: number): number;
@@ -504,6 +534,11 @@ export class Engine {
      */
     register_image(bytes: Uint8Array, mime: string): number;
     /**
+     * Link text to path across several separate `duplicate_node` calls, which
+     * each see only their own subtree. `pairs_json` is `[[original, copy], …]`.
+     */
+    relink_copies(pairs_json: string): void;
+    /**
      * Remove an artboard. Returns true if one was removed.
      */
     remove_artboard(id: number): boolean;
@@ -516,6 +551,11 @@ export class Engine {
      */
     remove_network_vertex(node_id: number, vertex_idx: number): void;
     remove_node(id: number): void;
+    /**
+     * Remove several nodes (a JSON array of ids), refreshing each group they
+     * leave once rather than once per node.
+     */
+    remove_nodes(ids_json: string): void;
     /**
      * The render-buffer protocol version the engine emits. Exposed so JS and
      * tests can assert the freshly-built wasm matches what the reader expects.
@@ -559,6 +599,17 @@ export class Engine {
     select_node(id: number, multi: boolean): void;
     send_backward(id: number): void;
     send_to_back(id: number): void;
+    /**
+     * `serialize_scene` for the undo stack: identical except that image and
+     * font bytes are left out, to be put back by `deserialize_scene` from what
+     * this engine already holds.
+     *
+     * Every edit pushes one of these and the stack keeps 50. With the bytes
+     * inside, one 5 MB photo made each nudge copy 5 MB and the stack hold
+     * 250 MB of the same picture. Only meaningful to the engine that wrote it;
+     * anything leaving the session wants `serialize_scene` or `serialize_proto`.
+     */
+    serialize_history(): Uint8Array;
     /**
      * Serialize scene to protobuf bytes (.vec file format).
      */
@@ -624,6 +675,11 @@ export class Engine {
      */
     set_guide(axis: string, index: number, pos: number): boolean;
     set_guide_locks_json(json: string): void;
+    /**
+     * Set the pick tolerance for the hit tests that follow, in screen pixels
+     * over zoom.
+     */
+    set_hit_zoom(zoom: number): void;
     /**
      * Add a raster image node referencing a previously-registered image id.
      * Set whether an image node samples with nearest-neighbour when scaled.
@@ -767,8 +823,20 @@ export class Engine {
 export class History {
     free(): void;
     [Symbol.dispose](): void;
+    /**
+     * Drop a top entry identical to the current state, so the undo that
+     * follows visibly does something. Returns how many were dropped.
+     */
+    drop_unchanged(current_state: Uint8Array): number;
     constructor(max_size: number);
-    push_state(data: Uint8Array): void;
+    /**
+     * Record the state an edit is about to change. Returns false when it equals
+     * the state already on top — the previous edit turned out to change
+     * nothing — in which case that entry stands for both. Otherwise pressing
+     * "bring to front" on the frontmost shape would spend one of the 50 steps
+     * each time and buy a ⌘Z that does nothing.
+     */
+    push_state(data: Uint8Array): boolean;
     redo(current_state: Uint8Array): Uint8Array | undefined;
     redo_len(): number;
     undo(current_state: Uint8Array): Uint8Array | undefined;
@@ -810,6 +878,7 @@ export interface InitOutput {
     readonly engine_add_rects: (a: number, b: number, c: number) => [number, number];
     readonly engine_add_star: (a: number, b: number, c: number, d: number, e: number, f: number) => number;
     readonly engine_add_text: (a: number, b: number, c: number, d: number, e: number, f: number) => number;
+    readonly engine_begin_batch: (a: number) => void;
     readonly engine_bring_forward: (a: number, b: number) => void;
     readonly engine_bring_to_front: (a: number, b: number) => void;
     readonly engine_clear_edge_paint: (a: number, b: number) => void;
@@ -834,6 +903,7 @@ export interface InitOutput {
     readonly engine_embedded_font_family: (a: number, b: number) => [number, number];
     readonly engine_embedded_font_italic: (a: number, b: number) => number;
     readonly engine_embedded_font_weight: (a: number, b: number) => number;
+    readonly engine_end_batch: (a: number) => void;
     readonly engine_face_bounds: (a: number, b: number) => [number, number];
     readonly engine_flatten_transform: (a: number, b: number) => number;
     readonly engine_flip_node_horizontal: (a: number, b: number) => void;
@@ -884,7 +954,9 @@ export interface InitOutput {
     readonly engine_get_node_transform_ptr: (a: number, b: number) => number;
     readonly engine_get_node_type: (a: number, b: number) => number;
     readonly engine_get_node_visible: (a: number, b: number) => number;
+    readonly engine_get_paint_bounds: (a: number, b: number) => [number, number];
     readonly engine_get_painted_edges: (a: number) => [number, number];
+    readonly engine_get_painted_nodes: (a: number, b: number, c: number, d: number, e: number) => [number, number];
     readonly engine_get_render_buffer: (a: number) => number;
     readonly engine_get_render_buffer_size: (a: number) => number;
     readonly engine_get_required_fonts_json: (a: number) => [number, number];
@@ -911,14 +983,17 @@ export interface InitOutput {
     readonly engine_new: () => number;
     readonly engine_paste_clipboard: (a: number, b: number, c: number) => [number, number];
     readonly engine_prune_unused_fonts: (a: number) => number;
+    readonly engine_prune_unused_images: (a: number) => number;
     readonly engine_query_edge_at: (a: number, b: number, c: number, d: number) => number;
     readonly engine_query_face_at: (a: number, b: number, c: number) => number;
     readonly engine_rebuild_vector_network: (a: number) => void;
     readonly engine_register_image: (a: number, b: number, c: number, d: number, e: number) => number;
+    readonly engine_relink_copies: (a: number, b: number, c: number) => void;
     readonly engine_remove_artboard: (a: number, b: number) => number;
     readonly engine_remove_guide: (a: number, b: number, c: number, d: number) => number;
     readonly engine_remove_network_vertex: (a: number, b: number, c: number) => void;
     readonly engine_remove_node: (a: number, b: number) => void;
+    readonly engine_remove_nodes: (a: number, b: number, c: number) => void;
     readonly engine_render_protocol_version: () => number;
     readonly engine_reorder_node: (a: number, b: number, c: number, d: number) => number;
     readonly engine_reorder_nodes: (a: number, b: number, c: number, d: number, e: number) => number;
@@ -928,6 +1003,7 @@ export interface InitOutput {
     readonly engine_select_node: (a: number, b: number, c: number) => void;
     readonly engine_send_backward: (a: number, b: number) => void;
     readonly engine_send_to_back: (a: number, b: number) => void;
+    readonly engine_serialize_history: (a: number) => [number, number];
     readonly engine_serialize_proto: (a: number) => [number, number];
     readonly engine_serialize_proto_base64: (a: number) => [number, number];
     readonly engine_serialize_scene: (a: number) => [number, number];
@@ -945,6 +1021,7 @@ export interface InitOutput {
     readonly engine_set_gap_tolerance: (a: number, b: number) => void;
     readonly engine_set_guide: (a: number, b: number, c: number, d: number, e: number) => number;
     readonly engine_set_guide_locks_json: (a: number, b: number, c: number) => void;
+    readonly engine_set_hit_zoom: (a: number, b: number) => void;
     readonly engine_set_image_pixelated: (a: number, b: number, c: number) => number;
     readonly engine_set_live_paint_group: (a: number, b: number) => void;
     readonly engine_set_markers_json: (a: number, b: number, c: number) => void;
@@ -983,8 +1060,9 @@ export interface InitOutput {
     readonly engine_update_path_points: (a: number, b: number, c: number, d: number) => void;
     readonly engine_update_render_buffer: (a: number, b: number, c: number, d: number, e: number) => void;
     readonly engine_update_render_buffer_culled: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => void;
+    readonly history_drop_unchanged: (a: number, b: number, c: number) => number;
     readonly history_new: (a: number) => number;
-    readonly history_push_state: (a: number, b: number, c: number) => void;
+    readonly history_push_state: (a: number, b: number, c: number) => number;
     readonly history_redo: (a: number, b: number, c: number) => [number, number];
     readonly history_redo_len: (a: number) => number;
     readonly history_undo: (a: number, b: number, c: number) => [number, number];

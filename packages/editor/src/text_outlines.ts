@@ -41,7 +41,7 @@ export async function ensureOutlineFont(
     if (parsedFontCache.has(key)) return parsedFontCache.get(key)!;
 
     // Make sure the TTF bytes are cached (loadGoogleFontData is a no-op if so).
-    if (!isFontLoaded(family)) {
+    if (!isFontLoaded(family, weight, italic)) {
         // loadGoogleFontData returns null IMMEDIATELY when a load for this
         // family is already in flight — it doesn't join it. Without waiting for
         // that load to settle we'd read no data and cache the failure below
@@ -52,10 +52,8 @@ export async function ensureOutlineFont(
         await fontsSettled();
     }
     const data = getFontDataForWeight(family, weight, italic);
-    if (!data) {
-        parsedFontCache.set(key, null);
-        return null;
-    }
+    // Not remembered: a failed fetch is worth another try the next time.
+    if (!data) return null;
     try {
         const font = opentype.parse(data);
         parsedFontCache.set(key, font);

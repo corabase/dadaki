@@ -157,6 +157,16 @@ export class Engine {
         return ret >>> 0;
     }
     /**
+     * Start a run of per-node edits whose groups are measured once, at the
+     * matching `end_batch`, instead of after every edit. Each edit re-unions
+     * all of its groups' descendants, so a gesture over N members of one group
+     * cost N × O(N): 460ms a frame at a thousand. Until the batch ends a
+     * group's own bounds are stale; everything else is current. Nests.
+     */
+    begin_batch() {
+        wasm.engine_begin_batch(this.__wbg_ptr);
+    }
+    /**
      * @param {number} id
      */
     bring_forward(id) {
@@ -410,6 +420,9 @@ export class Engine {
     embedded_font_weight(index) {
         const ret = wasm.engine_embedded_font_weight(this.__wbg_ptr, index);
         return ret >>> 0;
+    }
+    end_batch() {
+        wasm.engine_end_batch(this.__wbg_ptr);
     }
     /**
      * World-space AABB of one face's outline as `[minX, minY, maxX, maxY]`,
@@ -1058,6 +1071,20 @@ export class Engine {
         return ret !== 0;
     }
     /**
+     * World box `[minX, minY, maxX, maxY]` a node paints in; for a group, all
+     * of its visible descendants together. Never too small, sometimes a little
+     * too big (text is estimated) — for culling and for sizing a buffer, not
+     * for layout.
+     * @param {number} id
+     * @returns {Float32Array}
+     */
+    get_paint_bounds(id) {
+        const ret = wasm.engine_get_paint_bounds(this.__wbg_ptr, id);
+        var v1 = getArrayF32FromWasm0(ret[0], ret[1]).slice();
+        wasm.__wbindgen_free(ret[0], ret[1] * 4, 4);
+        return v1;
+    }
+    /**
      * All painted logical edges as JSON for rendering. Carries the exact-bézier
      * `outline` (anchor + handles) and the flattened `polyline` (fallback).
      * @returns {string}
@@ -1073,6 +1100,24 @@ export class Engine {
         } finally {
             wasm.__wbindgen_free(deferred1_0, deferred1_1, 1);
         }
+    }
+    /**
+     * `get_visible_nodes` for drawing: the nodes whose PAINT can reach the
+     * rect, not just their geometry. A marquee wants the first, a canvas the
+     * second — culled by geometry, a thick stroke or a soft shadow vanished as
+     * soon as the outline itself left the view, and at every seam of a tiled
+     * export.
+     * @param {number} min_x
+     * @param {number} min_y
+     * @param {number} max_x
+     * @param {number} max_y
+     * @returns {Uint32Array}
+     */
+    get_painted_nodes(min_x, min_y, max_x, max_y) {
+        const ret = wasm.engine_get_painted_nodes(this.__wbg_ptr, min_x, min_y, max_x, max_y);
+        var v1 = getArrayU32FromWasm0(ret[0], ret[1]).slice();
+        wasm.__wbindgen_free(ret[0], ret[1] * 4, 4);
+        return v1;
     }
     /**
      * @returns {number}
@@ -1393,6 +1438,16 @@ export class Engine {
         return ret >>> 0;
     }
     /**
+     * Drop images nothing in the document shows any more, so a saved file does
+     * not keep every picture that was ever placed in it. Undo can still bring
+     * one back: the bytes move to the session's archive.
+     * @returns {number}
+     */
+    prune_unused_images() {
+        const ret = wasm.engine_prune_unused_images(this.__wbg_ptr);
+        return ret >>> 0;
+    }
+    /**
      * Nearest paintable edge to a point (world units), or -1.
      * @param {number} x
      * @param {number} y
@@ -1435,6 +1490,16 @@ export class Engine {
         return ret >>> 0;
     }
     /**
+     * Link text to path across several separate `duplicate_node` calls, which
+     * each see only their own subtree. `pairs_json` is `[[original, copy], …]`.
+     * @param {string} pairs_json
+     */
+    relink_copies(pairs_json) {
+        const ptr0 = passStringToWasm0(pairs_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        wasm.engine_relink_copies(this.__wbg_ptr, ptr0, len0);
+    }
+    /**
      * Remove an artboard. Returns true if one was removed.
      * @param {number} id
      * @returns {boolean}
@@ -1468,6 +1533,16 @@ export class Engine {
      */
     remove_node(id) {
         wasm.engine_remove_node(this.__wbg_ptr, id);
+    }
+    /**
+     * Remove several nodes (a JSON array of ids), refreshing each group they
+     * leave once rather than once per node.
+     * @param {string} ids_json
+     */
+    remove_nodes(ids_json) {
+        const ptr0 = passStringToWasm0(ids_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        wasm.engine_remove_nodes(this.__wbg_ptr, ptr0, len0);
     }
     /**
      * The render-buffer protocol version the engine emits. Exposed so JS and
@@ -1573,6 +1648,23 @@ export class Engine {
      */
     send_to_back(id) {
         wasm.engine_send_to_back(this.__wbg_ptr, id);
+    }
+    /**
+     * `serialize_scene` for the undo stack: identical except that image and
+     * font bytes are left out, to be put back by `deserialize_scene` from what
+     * this engine already holds.
+     *
+     * Every edit pushes one of these and the stack keeps 50. With the bytes
+     * inside, one 5 MB photo made each nudge copy 5 MB and the stack hold
+     * 250 MB of the same picture. Only meaningful to the engine that wrote it;
+     * anything leaving the session wants `serialize_scene` or `serialize_proto`.
+     * @returns {Uint8Array}
+     */
+    serialize_history() {
+        const ret = wasm.engine_serialize_history(this.__wbg_ptr);
+        var v1 = getArrayU8FromWasm0(ret[0], ret[1]).slice();
+        wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
+        return v1;
     }
     /**
      * Serialize scene to protobuf bytes (.vec file format).
@@ -1768,6 +1860,14 @@ export class Engine {
         const ptr0 = passStringToWasm0(json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
         const len0 = WASM_VECTOR_LEN;
         wasm.engine_set_guide_locks_json(this.__wbg_ptr, ptr0, len0);
+    }
+    /**
+     * Set the pick tolerance for the hit tests that follow, in screen pixels
+     * over zoom.
+     * @param {number} zoom
+     */
+    set_hit_zoom(zoom) {
+        wasm.engine_set_hit_zoom(this.__wbg_ptr, zoom);
     }
     /**
      * Add a raster image node referencing a previously-registered image id.
@@ -2157,6 +2257,18 @@ export class History {
         wasm.__wbg_history_free(ptr, 0);
     }
     /**
+     * Drop a top entry identical to the current state, so the undo that
+     * follows visibly does something. Returns how many were dropped.
+     * @param {Uint8Array} current_state
+     * @returns {number}
+     */
+    drop_unchanged(current_state) {
+        const ptr0 = passArray8ToWasm0(current_state, wasm.__wbindgen_malloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.history_drop_unchanged(this.__wbg_ptr, ptr0, len0);
+        return ret >>> 0;
+    }
+    /**
      * @param {number} max_size
      */
     constructor(max_size) {
@@ -2166,12 +2278,19 @@ export class History {
         return this;
     }
     /**
+     * Record the state an edit is about to change. Returns false when it equals
+     * the state already on top — the previous edit turned out to change
+     * nothing — in which case that entry stands for both. Otherwise pressing
+     * "bring to front" on the frontmost shape would spend one of the 50 steps
+     * each time and buy a ⌘Z that does nothing.
      * @param {Uint8Array} data
+     * @returns {boolean}
      */
     push_state(data) {
         const ptr0 = passArray8ToWasm0(data, wasm.__wbindgen_malloc);
         const len0 = WASM_VECTOR_LEN;
-        wasm.history_push_state(this.__wbg_ptr, ptr0, len0);
+        const ret = wasm.history_push_state(this.__wbg_ptr, ptr0, len0);
+        return ret !== 0;
     }
     /**
      * @param {Uint8Array} current_state

@@ -48,6 +48,9 @@ function makeManager() {
     const input = {
         exitEditMode: vi.fn(),
         commitActiveTextEdit: vi.fn(),
+        cancelGesture: vi.fn(),
+        gestureInFlight: () => false,
+        adoptReplacedDocument() {},
         currentPathPoints: [] as unknown[],
     };
     const renderer = {
@@ -67,10 +70,36 @@ function makeManager() {
         tabStrip as any,
         () => {},
     );
-    return { dm, scene, renderer, fileService };
+    return { dm, scene, renderer, fileService, input };
 }
 
 describe('DocumentManager multi-doc', () => {
+    it('asks before closing a document with text still being typed', () => {
+        const { dm, input, scene } = makeManager();
+        const a = dm.create('A');
+        dm.create('B');
+        dm.activate(a.id);
+        input.commitActiveTextEdit.mockImplementation(() => {
+            scene.addRect(0, 0, 10, 10);
+        });
+        const confirm = vi.spyOn(window, 'confirm').mockReturnValue(false);
+        dm.close(a.id);
+        expect(confirm).toHaveBeenCalledOnce();
+        expect(dm.all()).toContain(a);
+    });
+
+    it('calls off a drag in the document being left', () => {
+        const { dm, input } = makeManager();
+        const a = dm.create('A');
+        dm.create('B');
+        let during: unknown = null;
+        input.cancelGesture.mockImplementation(() => {
+            during = dm.active()?.name;
+        });
+        dm.activate(a.id);
+        expect(during).toBe('B');
+    });
+
     it('gives each document its own engine; switching preserves content', () => {
         const { dm, scene } = makeManager();
         const a = dm.create('A');

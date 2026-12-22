@@ -34,7 +34,9 @@ export class ExportDialog {
     constructor(
         private onExport: (opts: ExportOptions) => void,
         /** Supplies the current artboards at open time. */
-        private getArtboards: () => ArtboardChoice[] = () => [],
+        private getArtboards: () => ArtboardChoice[],
+        /** Aborts when the editor is destroyed. */
+        signal: AbortSignal,
     ) {
         this.overlay = document.createElement('div');
         this.overlay.className = 'modal-overlay';
@@ -46,9 +48,14 @@ export class ExportDialog {
         this.overlay.addEventListener('click', (e) => {
             if (e.target === this.overlay) this.close();
         });
-        document.addEventListener('keydown', (e) => {
-            if (e.key === 'Escape' && this.isOpen()) this.close();
-        });
+        document.addEventListener(
+            'keydown',
+            (e) => {
+                if (e.key === 'Escape' && this.isOpen()) this.close();
+            },
+            { signal },
+        );
+        signal.addEventListener('abort', () => this.overlay.remove());
     }
 
     private build(): void {

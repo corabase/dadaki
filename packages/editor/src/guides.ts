@@ -50,6 +50,8 @@ export class GuidesController {
         private scene: WasmScene,
         private renderer: Renderer,
         private input: InputManager,
+        /** Aborts when the editor is destroyed. */
+        signal: AbortSignal,
     ) {
         this.top = container.querySelector('#ruler-top') as HTMLCanvasElement;
         this.left = container.querySelector('#ruler-left') as HTMLCanvasElement;
@@ -61,7 +63,7 @@ export class GuidesController {
         this.left.addEventListener('pointerdown', (e) => this.startCreate(e, 'x'));
         this.corner.addEventListener('click', () => this.toggleGridSnap());
 
-        window.addEventListener('resize', () => this.syncRulers());
+        window.addEventListener('resize', () => this.syncRulers(), { signal });
         this.syncCornerUi();
         this.syncRulers();
     }
@@ -222,7 +224,7 @@ export class GuidesController {
         if (this.isOverRuler(e.clientX, e.clientY)) {
             this.scene.removeGuide(axis, index);
         } else {
-            this.scene.autosave?.trigger();
+            this.scene.commitGuides();
         }
         this.renderer.requestRender();
     }
@@ -265,7 +267,7 @@ export class GuidesController {
     // Locks live in the scene (persisted via guide_locks_json) and are keyed by
     // axis+position, not index — index shifts when other guides are removed, and a
     // locked guide can't move so its position is stable.
-    private guidePos(hit: GuideHit): number {
+    guidePos(hit: GuideHit): number {
         const g = this.scene.getGuides();
         return hit.axis === 'x' ? g.x[hit.index] : g.y[hit.index];
     }
@@ -281,8 +283,9 @@ export class GuidesController {
 
     /** Remove a guide (and drop any lock it held). One undo step. */
     deleteGuide(hit: GuideHit): void {
-        this.scene.setGuideLocked(hit.axis, this.guidePos(hit), false);
+        // Snapshot first, or undo brings the guide back without its lock.
         this.scene.pushHistorySnapshot();
+        this.scene.setGuideLocked(hit.axis, this.guidePos(hit), false);
         this.scene.removeGuide(hit.axis, hit.index);
         this.renderer.requestRender();
     }

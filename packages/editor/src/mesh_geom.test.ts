@@ -99,7 +99,11 @@ describe('tessellation', () => {
         const { u, v } = subdivisionCounts(big, 100); // extreme zoom
         const tess = tessellate(big, u, v);
         expect(tess.positions.length / 2).toBeLessThanOrEqual(65536);
-        for (const idx of tess.indices) expect(idx).toBeLessThan(tess.positions.length / 2);
+        // One assertion, not one per index: there are hundreds of thousands, and
+        // `expect` is slow enough that a busy machine hit the test timeout.
+        let highest = 0;
+        for (const idx of tess.indices) highest = Math.max(highest, idx);
+        expect(highest).toBeLessThan(tess.positions.length / 2);
     });
 });
 

@@ -28,6 +28,7 @@ import { type AlignMode, alignSelection, distributeSelection } from './align';
 import { applyBooleanOp, type BoolOp } from './boolean_ops';
 import { colorToHex, parseHex } from './color_picker';
 import { DEFAULT_TEXT_FONT } from './fonts';
+import { geometryBBox } from './mesh_fit';
 import { parseSVGPathD } from './svg_utils';
 import type {
     Color,
@@ -485,8 +486,41 @@ export function createAgentApi(deps: AgentDeps): AgentApi {
             }
         }
         if (style.opacity !== undefined) next.opacity = style.opacity;
-        if (style.cornerRadius !== undefined) next.corner_radius = style.cornerRadius;
         scene.setNodeStyleNoHistory(id, JSON.stringify(next));
+        if (style.cornerRadius !== undefined) setRadius(id, style.cornerRadius);
+    };
+
+    /** Round a node's corners: a rectangle has one radius, a path has one on
+     *  every vertex. */
+    const setRadius = (id: number, radius: number) => {
+        const path = scene.getNodeGeometry(id)?.Path;
+        if (path) {
+            for (const sp of path.subpaths) for (const p of sp.points) p.corner_radius = radius;
+            scene.updatePathPointsNoHistory(id, JSON.stringify(path.subpaths));
+            return;
+        }
+        const style = scene.getNodeStyle(id);
+        if (!style) return;
+        scene.setNodeStyleNoHistory(id, JSON.stringify({ ...style, corner_radius: radius }));
+    };
+
+    /**
+     * The nodes a paint edit on `ids` has to reach to be seen. A group paints
+     * nothing itself, so its style is no place for a fill; its shapes are. The
+     * exceptions paint as one: a boolean group, and for fills a Live Paint group.
+     */
+    const paintable = (ids: number | number[], kind: 'fills' | 'strokes'): number[] => {
+        const out = new Set<number>();
+        const visit = (id: number) => {
+            const descend =
+                scene.getNodeType(id) === 3 &&
+                !scene.isBooleanGroup(id) &&
+                !(kind === 'fills' && scene.getNodeLivePaint(id));
+            if (!descend) out.add(id);
+            else for (const child of scene.getNodeChildren(id)) visit(child);
+        };
+        for (const id of requireNodes(ids)) visit(id);
+        return [...out];
     };
 
     /** Read-modify-write a node's style inside the caller's transaction. */
@@ -499,6 +533,31 @@ export function createAgentApi(deps: AgentDeps): AgentApi {
                 scene.setNodeStyleNoHistory(id, JSON.stringify(edit({ ...current })));
             }
         });
+    };
+
+    /**
+     * The geometry size that gives a leaf a `w`×`h` bounding box, which is the
+     * size `describe` reports. Turned a quarter, a shape's own width runs down
+     * the page; in between, each side is scaled by the axis it lies closer to,
+     * so asking for the size just read, or a multiple of it, is always exact.
+     */
+    const localSizeForBox = (id: number, w: number, h: number): { w: number; h: number } => {
+        const t = scene.getTransform(id); // world matrix, row-major
+        const [a, b, c, d] = [t[0], t[1], t[3], t[4]].map(Math.abs);
+        const tilt = 1e-4 * Math.max(a, b, c, d);
+        if (b <= tilt && c <= tilt) return scene.worldSizeToLocal(id, w, h);
+        if (a <= tilt && d <= tilt) return scene.worldSizeToLocal(id, h, w);
+        const node = scene.getNode(id);
+        const own =
+            node &&
+            (node.geometry.Image
+                ? { w: node.geometry.Image.width, h: node.geometry.Image.height }
+                : geometryBBox(node.geometry));
+        if (!own) return scene.worldSizeToLocal(id, w, h);
+        const box = scene.getNodeBounds(id);
+        const kx = w / Math.max(box[2] - box[0], 1e-6);
+        const ky = h / Math.max(box[3] - box[1], 1e-6);
+        return c > a ? { w: own.w * ky, h: own.h * kx } : { w: own.w * kx, h: own.h * ky };
     };
 
     /** The primary artboard, which is the frame `exportSVG` renders. */
@@ -743,11 +802,11 @@ export function createAgentApi(deps: AgentDeps): AgentApi {
 
         setFill(ids, hex) {
             const fills: Paint[] = hex === null ? [] : [requireColor(hex)];
-            editStyle(ids, (s) => ({ ...s, fills }));
+            editStyle(paintable(ids, 'fills'), (s) => ({ ...s, fills }));
         },
 
         setStroke(ids, hex, width) {
-            editStyle(ids, (s) => {
+            editStyle(paintable(ids, 'strokes'), (s) => {
                 if (hex === null) return { ...s, strokes: [] };
                 return { ...s, strokes: [makeStroke(s.strokes?.[0], requireColor(hex), width)] };
             });
@@ -756,7 +815,7 @@ export function createAgentApi(deps: AgentDeps): AgentApi {
         setGradient(ids, gradient) {
             // Endpoints are per-node (they're resolved against each node's own
             // box), so this can't share one paint across the batch.
-            const list = requireNodes(ids);
+            const list = paintable(ids, 'fills');
             scene.transaction(() => {
                 for (const id of list) {
                     const node = scene.getNode(id);
@@ -820,7 +879,10 @@ export function createAgentApi(deps: AgentDeps): AgentApi {
         },
 
         setCornerRadius(ids, radius) {
-            editStyle(ids, (s) => ({ ...s, corner_radius: radius }));
+            const list = paintable(ids, 'strokes');
+            scene.transaction(() => {
+                for (const id of list) setRadius(id, radius);
+            });
         },
 
         // The whole API speaks world units — that is what describe_scene
@@ -829,7 +891,8 @@ export function createAgentApi(deps: AgentDeps): AgentApi {
         // imported SVG's, or a group that has been resized) a move went the
         // wrong distance and a resize came out the wrong size.
         move(ids, dx, dy) {
-            const list = requireNodes(ids);
+            // A child listed along with its group moves once, with the group.
+            const list = scene.dedupSelection(requireNodes(ids));
             scene.transaction(() => {
                 for (const id of list) scene.moveNodeWorld(id, dx, dy);
             });
@@ -868,7 +931,7 @@ export function createAgentApi(deps: AgentDeps): AgentApi {
             }
             // A group is sized in world units by the engine; a leaf's geometry
             // is written in its own space.
-            const size = scene.getNodeType(id) === 3 ? { w, h } : scene.worldSizeToLocal(id, w, h);
+            const size = scene.getNodeType(id) === 3 ? { w, h } : localSizeForBox(id, w, h);
             scene.transaction(() => scene.resizeNode(id, size.w, size.h));
         },
 
